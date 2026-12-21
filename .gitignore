@@ -1,0 +1,58 @@
+# Dependencies
+node_modules/
+
+# Build & output artifacts
+dist/
+dist-ssr/
+src-tauri/target/
+src-tauri/gen/
+build/
+out/
+
+# Local review exports
+review_export/
+review_export.zip
+
+# Local logs & caches
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.vite/
+
+# Editor & OS files
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+
+# Models, audio assets & databases
+src-tauri/models/
+*.onnx
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.gguf
+*.bpe
+*.model
+*.wav
+*.mp3
+*.ogg
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite*
+
+# Secrets & environment variables
+.env
+.env.*
+!.env.example
+.dev.vars
+credentials.*
+*.key
+*.pem
+*.pfx
+*.p12

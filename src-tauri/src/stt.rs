@@ -1,0 +1,3392 @@
+use crate::actions::{format_launch_label, launch_target_async, MIN_LAUNCH_COOLDOWN_MS};
+use crate::audio::{
+    AudioCapture, AudioChunk, AudioRingConsumer, CausalDenoiser, FRAME_HOP_SAMPLES,
+    TARGET_SAMPLE_RATE,
+};
+use crate::cloud::{DeepgramEngine, GroqOpenAiEngine};
+use crate::config::{
+    format_macro_label, ActionType, AppSettings, BindEntry, BindFolder, Language, ListenMode,
+    LocalEngineId, MacroStep, Phase2Mode, PhaseScope, RecognitionPriority, SttMode, TriggerType,
+    DEFAULT_FOLDER_ID,
+};
+use crate::keys::KeyExecutor;
+use crate::models::{
+    effective_precision, resolve_silero_vad_path, resolve_single_model_files,
+    resolve_transducer_files, resolve_whisper_files, ResolvedSingleModelFiles,
+    ResolvedTransducerFiles, ResolvedWhisperFiles,
+};
+use crate::sound_trigger::SoundTriggerEngine;
+use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
+use serde::Serialize;
+use sherpa_onnx::{
+    KeywordSpotter, KeywordSpotterConfig, OfflineNemoEncDecCtcModelConfig, OfflineRecognizer,
+    OfflineRecognizerConfig, OfflineTransducerModelConfig, OfflineWhisperModelConfig, OnlineStream, OnlineTransducerModelConfig, SileroVadModelConfig,
+    VadModelConfig, VoiceActivityDetector,
+};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use strsim::normalized_levenshtein;
+use tauri::{AppHandle, Emitter};
+
+const GLOBAL_SPEECH_GUARD_MS: u64 = 200;
+const SOUND_CLAIM_DEDUP_MS: u64 = 260;
+const SPEECH_CLAIM_SOUND_SUPPRESS_MS: u64 = 250;
+/// Throttle UI `voice_level` emits to 25 FPS (40 ms) so 10 ms audio hops never spam WebView IPC.
+const VOICE_LEVEL_INTERVAL: Duration = Duration::from_millis(40);
+const DIAGNOSTICS_INTERVAL: Duration = Duration::from_millis(500);
+const ACTIVE_POLL_TIMEOUT: Duration = Duration::from_millis(2);
+const IDLE_POLL_TIMEOUT: Duration = Duration::from_millis(25);
+
+/// Lock-free-style atomic snapshot holder providing the exact `load()` / `store()` API
+/// of `arc-swap` safely in std Rust (zero `unsafe`, ~10 ns uncontended SRWLOCK read).
+pub struct AtomicContext<T> {
+    inner: RwLock<Arc<T>>,
+}
+
+impl<T> AtomicContext<T> {
+    pub fn new(initial: Arc<T>) -> Self {
+        Self {
+            inner: RwLock::new(initial),
+        }
+    }
+
+    #[inline]
+    pub fn load(&self) -> Arc<T> {
+        self.inner.read().unwrap().clone()
+    }
+
+    #[inline]
+    pub fn store(&self, next: Arc<T>) {
+        *self.inner.write().unwrap() = next;
+    }
+}
+
+/// Immutable recognition snapshot swapped atomically whenever folders, Phase 2,
+/// `all_binds_disabled`, or per-bind thresholds change — without stopping audio capture
+/// or clearing the streaming ring buffer.
+#[derive(Debug, Clone)]
+pub struct RecognitionContext {
+    pub all_binds_disabled: bool,
+    pub enabled_folders: HashSet<String>,
+    pub phase2_active: HashSet<String>,
+    pub sound_thresholds: HashMap<String, f32>,
+    pub generation: u64,
+}
+
+fn build_recognition_context(
+    all_binds_disabled: bool,
+    enabled_folders: &HashSet<String>,
+    phase2_active: HashSet<String>,
+    binds: &[BindEntry],
+    generation: u64,
+) -> RecognitionContext {
+    let mut sound_thresholds = HashMap::new();
+    for b in binds {
+        if b.trigger_type == TriggerType::Sound {
+            if let Some(t) = b.threshold.or(b.sound_threshold) {
+                sound_thresholds.insert(
+                    b.id.clone(),
+                    t.clamp(crate::sound_trigger::MIN_SOUND_THRESHOLD, 0.98),
+                );
+            }
+        }
+    }
+    RecognitionContext {
+        all_binds_disabled,
+        enabled_folders: enabled_folders.clone(),
+        phase2_active,
+        sound_thresholds,
+        generation,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SttTranscript {
+    pub text: String,
+    pub is_final: bool,
+    pub latency_ms: u64,
+    pub utterance_ms: Option<u64>,
+    pub should_reset_on_match: bool,
+    /// Sample interval `[start_sample, end_sample)` at 16 kHz for overlap-based deduplication
+    /// on repeated back-to-back identical words (e.g. «бласт бласт»).
+    pub span: Option<(u64, u64)>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WavDryRunSummary {
+    pub file_name: String,
+    pub duration_ms: u64,
+    pub accepted_count: usize,
+    pub duplicate_count: usize,
+    pub elapsed_ms: u64,
+    pub engine_label: String,
+    pub best_dtw_name: Option<String>,
+    pub best_dtw_score: f32,
+    pub dtw_templates_loaded: usize,
+}
+
+pub trait SttEngine: Send {
+    fn name(&self) -> &'static str;
+    fn process_chunk(
+        &mut self,
+        samples_16k: &[f32],
+        above_gate: bool,
+        captured_at: Instant,
+    ) -> Result<Vec<SttTranscript>, String>;
+    fn reset_stream(&mut self);
+    fn update_config(&mut self, settings: &AppSettings, binds: &[BindEntry]) -> Result<(), String>;
+    /// Returns `true` when the speech engine is actively tracking an in-progress utterance
+    /// (e.g. Silero VAD segment open), used to avoid firing a sound bind over an active voice bind.
+    fn is_speech_active(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceLevelEvent {
+    pub rms: f32,
+    pub threshold: f32,
+    pub above_gate: bool,
+    pub listening: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeechPartialEvent {
+    pub text: String,
+    pub is_final: bool,
+    pub engine: String,
+    pub latency_ms: u64,
+    pub utterance_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyTriggeredEvent {
+    pub bind_id: String,
+    pub trigger_kind: TriggerType,
+    pub action_type: ActionType,
+    pub launch_target: Option<String>,
+    pub phrase: String,
+    pub matched_text: String,
+    pub key: String,
+    pub score: f64,
+    pub latency_ms: u64,
+    pub utterance_ms: Option<u64>,
+    pub engine: String,
+    pub status: &'static str,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PipelineDiagnosticsEvent {
+    pub dsp_engine_ms: f32,
+    pub buffer_ms: f32,
+    pub queue_len: usize,
+    pub hold_active: bool,
+    pub ptt_suppressed: bool,
+    pub listening: bool,
+    pub active_mode_label: String,
+    pub context_generation: u64,
+    pub best_dtw_name: Option<String>,
+    pub best_dtw_score: f32,
+    pub dtw_templates_loaded: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineStatusEvent {
+    pub listening: bool,
+    pub mode: SttMode,
+    pub language: Language,
+    pub local_engine: LocalEngineId,
+    pub engine_label: String,
+    pub ready: bool,
+    pub error: Option<String>,
+    pub device_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Phase2StateEvent {
+    pub folder_id: String,
+    pub folder_name: String,
+    pub active: bool,
+    pub mode: Phase2Mode,
+    pub remaining_sec: Option<u64>,
+    pub reason: String,
+    pub timestamp_ms: u64,
+}
+
+pub enum PipelineCommand {
+    SetListening(bool),
+    UpdateConfig {
+        settings: AppSettings,
+        folders: Vec<BindFolder>,
+        binds: Vec<BindEntry>,
+    },
+    ReloadEngine {
+        settings: AppSettings,
+        folders: Vec<BindFolder>,
+        binds: Vec<BindEntry>,
+    },
+    ReloadSoundEngine {
+        binds: Vec<BindEntry>,
+    },
+    SetSampleRecorder(Option<Sender<AudioChunk>>),
+    ResetPhase2 {
+        folder_id: Option<String>,
+    },
+    EmitPhase2States,
+    EmitStatus,
+    Shutdown,
+}
+
+struct Phase2Tracker {
+    active: HashMap<String, Option<Instant>>, // folder_id -> deadline (None = infinite)
+}
+
+impl Phase2Tracker {
+    fn new() -> Self {
+        Self {
+            active: HashMap::new(),
+        }
+    }
+
+    fn active_set(&self) -> HashSet<String> {
+        self.active.keys().cloned().collect()
+    }
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn trigger_event(&mut self, folder: &BindFolder) -> Phase2StateEvent {
+        let deadline = match folder.phase2_mode {
+            Phase2Mode::Timer => {
+                Some(Instant::now() + Duration::from_secs(folder.phase2_duration_sec.max(1)))
+            }
+            Phase2Mode::Infinite => None,
+        };
+        let remaining_sec = match folder.phase2_mode {
+            Phase2Mode::Timer => Some(folder.phase2_duration_sec.max(1)),
+            Phase2Mode::Infinite => None,
+        };
+        self.active.insert(folder.id.clone(), deadline);
+        Phase2StateEvent {
+            folder_id: folder.id.clone(),
+            folder_name: folder.name.clone(),
+            active: true,
+            mode: folder.phase2_mode,
+            remaining_sec,
+            reason: "triggered".to_string(),
+            timestamp_ms: Self::now_ms(),
+        }
+    }
+
+    #[allow(dead_code)]
+    fn trigger(&mut self, app: &AppHandle, folder: &BindFolder) {
+        let ev = self.trigger_event(folder);
+        let _ = app.emit("phase2_state", ev);
+    }
+
+    fn expire_due(&mut self, app: &AppHandle, folders: &[BindFolder]) -> bool {
+        let now = Instant::now();
+        let expired: Vec<String> = self
+            .active
+            .iter()
+            .filter_map(|(id, dl)| match dl {
+                Some(deadline) if now >= *deadline => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        let changed = !expired.is_empty();
+        for id in expired {
+            self.active.remove(&id);
+            let folder_name = folders
+                .iter()
+                .find(|f| f.id == id)
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| id.clone());
+            let mode = folders
+                .iter()
+                .find(|f| f.id == id)
+                .map(|f| f.phase2_mode)
+                .unwrap_or(Phase2Mode::Timer);
+            let _ = app.emit(
+                "phase2_state",
+                Phase2StateEvent {
+                    folder_id: id,
+                    folder_name,
+                    active: false,
+                    mode,
+                    remaining_sec: Some(0),
+                    reason: "expired".to_string(),
+                    timestamp_ms: Self::now_ms(),
+                },
+            );
+        }
+        changed
+    }
+
+    fn reset(&mut self, app: &AppHandle, folders: &[BindFolder], target: Option<&str>) {
+        let to_reset: Vec<String> = match target {
+            Some(id) => {
+                if self.active.contains_key(id) {
+                    vec![id.to_string()]
+                } else {
+                    Vec::new()
+                }
+            }
+            None => self.active.keys().cloned().collect(),
+        };
+        for id in to_reset {
+            self.active.remove(&id);
+            let folder_name = folders
+                .iter()
+                .find(|f| f.id == id)
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| id.clone());
+            let mode = folders
+                .iter()
+                .find(|f| f.id == id)
+                .map(|f| f.phase2_mode)
+                .unwrap_or(Phase2Mode::Timer);
+            let _ = app.emit(
+                "phase2_state",
+                Phase2StateEvent {
+                    folder_id: id,
+                    folder_name,
+                    active: false,
+                    mode,
+                    remaining_sec: Some(0),
+                    reason: "reset".to_string(),
+                    timestamp_ms: Self::now_ms(),
+                },
+            );
+        }
+    }
+
+    fn emit_all(&self, app: &AppHandle, folders: &[BindFolder]) {
+        let now = Instant::now();
+        for (id, dl) in &self.active {
+            let folder = folders.iter().find(|f| f.id == *id);
+            let folder_name = folder.map(|f| f.name.clone()).unwrap_or_else(|| id.clone());
+            let mode = folder.map(|f| f.phase2_mode).unwrap_or(Phase2Mode::Timer);
+            let remaining_sec = dl.map(|deadline| deadline.saturating_duration_since(now).as_secs());
+            let _ = app.emit(
+                "phase2_state",
+                Phase2StateEvent {
+                    folder_id: id.clone(),
+                    folder_name,
+                    active: true,
+                    mode,
+                    remaining_sec,
+                    reason: "sync".to_string(),
+                    timestamp_ms: Self::now_ms(),
+                },
+            );
+        }
+    }
+
+    fn prune_missing(&mut self, folders: &[BindFolder]) {
+        let existing: HashSet<&str> = folders.iter().map(|f| f.id.as_str()).collect();
+        self.active.retain(|id, _| existing.contains(id.as_str()));
+    }
+}
+
+fn enabled_folder_ids(folders: &[BindFolder]) -> HashSet<String> {
+    folders
+        .iter()
+        .filter(|f| f.enabled)
+        .map(|f| f.id.clone())
+        .collect()
+}
+
+#[derive(Clone)]
+pub struct SttController {
+    cmd_tx: Sender<PipelineCommand>,
+    listening: Arc<AtomicBool>,
+    context: Arc<AtomicContext<RecognitionContext>>,
+    next_gen: Arc<AtomicU64>,
+    worker_handle: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
+}
+
+impl SttController {
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn(
+        app: AppHandle,
+        app_data_dir: PathBuf,
+        model_roots: Vec<PathBuf>,
+        initial_settings: AppSettings,
+        initial_folders: Vec<BindFolder>,
+        initial_binds: Vec<BindEntry>,
+        ui_visible: Arc<AtomicBool>,
+        hold_key_down: Arc<AtomicBool>,
+        discord_ptt_down: Arc<AtomicBool>,
+        key_executor: KeyExecutor,
+        on_listening_change: impl Fn(bool) + Send + 'static,
+    ) -> Self {
+        let (cmd_tx, cmd_rx) = bounded::<PipelineCommand>(32);
+        let listening = Arc::new(AtomicBool::new(false));
+        let listening_clone = Arc::clone(&listening);
+        let initial_enabled = enabled_folder_ids(&initial_folders);
+        let context = Arc::new(AtomicContext::new(Arc::new(build_recognition_context(
+            initial_settings.all_binds_disabled,
+            &initial_enabled,
+            HashSet::new(),
+            &initial_binds,
+            1,
+        ))));
+        let next_gen = Arc::new(AtomicU64::new(2));
+        let ctx_thread = Arc::clone(&context);
+        let gen_thread = Arc::clone(&next_gen);
+
+        let handle = thread::Builder::new()
+            .name("voicebind-stt".to_string())
+            .spawn(move || {
+                run_pipeline_loop(
+                    app,
+                    app_data_dir,
+                    model_roots,
+                    initial_settings,
+                    initial_folders,
+                    initial_binds,
+                    ui_visible,
+                    hold_key_down,
+                    discord_ptt_down,
+                    ctx_thread,
+                    gen_thread,
+                    key_executor,
+                    listening_clone,
+                    cmd_rx,
+                    on_listening_change,
+                );
+            })
+            .expect("Failed to spawn dedicated VoiceBind STT thread");
+
+        Self {
+            cmd_tx,
+            listening,
+            context,
+            next_gen,
+            worker_handle: Arc::new(Mutex::new(Some(handle))),
+        }
+    }
+
+    pub fn context_snapshot(&self) -> Arc<RecognitionContext> {
+        self.context.load()
+    }
+
+    pub fn swap_context(
+        &self,
+        all_binds_disabled: bool,
+        folders: &[BindFolder],
+        binds: &[BindEntry],
+    ) {
+        let cur = self.context.load();
+        let enabled = enabled_folder_ids(folders);
+        let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        let next = build_recognition_context(
+            all_binds_disabled,
+            &enabled,
+            cur.phase2_active.clone(),
+            binds,
+            gen,
+        );
+        self.context.store(Arc::new(next));
+    }
+
+    pub fn is_listening(&self) -> bool {
+        self.listening.load(Ordering::Relaxed)
+    }
+
+    pub fn set_listening(&self, active: bool) {
+        let _ = self.cmd_tx.send(PipelineCommand::SetListening(active));
+    }
+
+    pub fn toggle_listening(&self) -> bool {
+        let next = !self.is_listening();
+        self.set_listening(next);
+        next
+    }
+
+    pub fn update_config(
+        &self,
+        settings: AppSettings,
+        folders: Vec<BindFolder>,
+        binds: Vec<BindEntry>,
+    ) {
+        let _ = self.cmd_tx.send(PipelineCommand::UpdateConfig {
+            settings,
+            folders,
+            binds,
+        });
+    }
+
+    pub fn reload_engine(
+        &self,
+        settings: AppSettings,
+        folders: Vec<BindFolder>,
+        binds: Vec<BindEntry>,
+    ) {
+        let _ = self.cmd_tx.send(PipelineCommand::ReloadEngine {
+            settings,
+            folders,
+            binds,
+        });
+    }
+
+    pub fn reset_phase2(&self, folder_id: Option<String>) {
+        let _ = self.cmd_tx.send(PipelineCommand::ResetPhase2 { folder_id });
+    }
+
+    pub fn emit_phase2_states(&self) {
+        let _ = self.cmd_tx.send(PipelineCommand::EmitPhase2States);
+    }
+
+    pub fn reload_sound_engine(&self, binds: Vec<BindEntry>) {
+        let _ = self
+            .cmd_tx
+            .send(PipelineCommand::ReloadSoundEngine { binds });
+    }
+
+    pub fn set_sample_recorder(&self, recorder: Option<Sender<AudioChunk>>) {
+        let _ = self.cmd_tx.send(PipelineCommand::SetSampleRecorder(recorder));
+    }
+
+    pub fn emit_status(&self) {
+        let _ = self.cmd_tx.send(PipelineCommand::EmitStatus);
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self
+            .cmd_tx
+            .send_timeout(PipelineCommand::Shutdown, Duration::from_secs(2));
+        if let Ok(mut slot) = self.worker_handle.lock() {
+            if let Some(handle) = slot.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_pipeline_loop(
+    app: AppHandle,
+    app_data_dir: PathBuf,
+    model_roots: Vec<PathBuf>,
+    mut settings: AppSettings,
+    mut folders: Vec<BindFolder>,
+    mut binds: Vec<BindEntry>,
+    ui_visible: Arc<AtomicBool>,
+    hold_key_down: Arc<AtomicBool>,
+    discord_ptt_down: Arc<AtomicBool>,
+    context: Arc<AtomicContext<RecognitionContext>>,
+    next_gen: Arc<AtomicU64>,
+    key_executor: KeyExecutor,
+    listening_flag: Arc<AtomicBool>,
+    cmd_rx: Receiver<PipelineCommand>,
+    on_listening_change: impl Fn(bool) + Send + 'static,
+) {
+    let mut matcher = BindMatcher::new(&binds);
+    let mut sound_engine = SoundTriggerEngine::new(&app_data_dir, &model_roots, &binds);
+    let mut denoiser = CausalDenoiser::new(TARGET_SAMPLE_RATE);
+    let mut denoised_buf = Vec::<f32>::with_capacity(FRAME_HOP_SAMPLES);
+    let mut phase2 = Phase2Tracker::new();
+    let mut enabled_folders = enabled_folder_ids(&folders);
+    let mut sound_claimed_until: Option<Instant> = None;
+    let mut speech_sound_suppress_until: Option<Instant> = None;
+    let mut last_any_trigger_time: Option<Instant> = None;
+    let mut last_level_emit_at: Option<Instant> = None;
+    let mut last_diag_emit_at = Instant::now();
+    let mut diag_frame_sum_us: u64 = 0;
+    let mut diag_frame_count: u64 = 0;
+    let mut last_tick_at = Instant::now();
+    let mut sample_recorder: Option<Sender<AudioChunk>> = None;
+    let mut active_capture: Option<(AudioCapture, AudioRingConsumer)> = None;
+
+    let store_context = |all_disabled: bool, en_folders: &HashSet<String>, p2: &Phase2Tracker, bs: &[BindEntry]| {
+        let gen = next_gen.fetch_add(1, Ordering::Relaxed);
+        let next = build_recognition_context(all_disabled, en_folders, p2.active_set(), bs, gen);
+        context.store(Arc::new(next));
+    };
+
+    let build_engine =
+        |s: &AppSettings, b: &[BindEntry]| -> Result<Box<dyn SttEngine>, String> {
+            match s.stt_mode {
+                SttMode::Local => build_local_engine(&app_data_dir, &model_roots, s, b),
+                SttMode::Deepgram => Ok(Box::new(DeepgramEngine::new(s)?)),
+                SttMode::Groq => Ok(Box::new(GroqOpenAiEngine::new(s)?)),
+            }
+        };
+
+    let (mut engine, mut engine_error): (Option<Box<dyn SttEngine>>, Option<String>) =
+        if settings.recognition_priority.speech_enabled() && settings.stt_mode == SttMode::Local {
+            match build_engine(&settings, &binds) {
+                Ok(e) => (Some(e), None),
+                Err(err) => (None, Some(err)),
+            }
+        } else {
+            (None, None)
+        };
+
+    let mut is_listening = false;
+    emit_status(
+        &app,
+        is_listening,
+        &settings,
+        engine.as_deref(),
+        engine_error.as_deref(),
+        None,
+    );
+
+    let mut shutting_down = false;
+    let mut deferred_cmd: Option<PipelineCommand> = None;
+    loop {
+        // 1. Drain control commands without blocking the real-time audio loop.
+        let mut pending_cmds = Vec::new();
+        if let Some(cmd) = deferred_cmd.take() {
+            pending_cmds.push(cmd);
+        }
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            pending_cmds.push(cmd);
+        }
+        if pending_cmds.is_empty() && !is_listening {
+            match cmd_rx.recv_timeout(IDLE_POLL_TIMEOUT) {
+                Ok(cmd) => pending_cmds.push(cmd),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        for cmd in pending_cmds {
+            match cmd {
+                PipelineCommand::EmitStatus => {
+                    emit_status(
+                        &app,
+                        is_listening,
+                        &settings,
+                        engine.as_deref(),
+                        engine_error.as_deref(),
+                        active_capture.as_ref().map(|(c, _)| c.device_name.as_str()),
+                    );
+                }
+                PipelineCommand::EmitPhase2States => {
+                    phase2.expire_due(&app, &folders);
+                    phase2.emit_all(&app, &folders);
+                }
+                PipelineCommand::ResetPhase2 { folder_id } => {
+                    phase2.reset(&app, &folders, folder_id.as_deref());
+                    store_context(settings.all_binds_disabled, &enabled_folders, &phase2, &binds);
+                }
+                PipelineCommand::SetSampleRecorder(rec) => {
+                    sample_recorder = rec;
+                    sound_engine.reset_stream();
+                    denoiser.reset();
+                }
+                PipelineCommand::Shutdown => {
+                    key_executor.cancel_all();
+                    drop(active_capture.take());
+                    drop(engine.take());
+                    shutting_down = true;
+                    break;
+                }
+                PipelineCommand::SetListening(want_listen) => {
+                    if want_listen == is_listening {
+                        continue;
+                    }
+                    if want_listen {
+                        let had_engine_error = engine_error.is_some();
+                        engine_error = None;
+                        if settings.recognition_priority.speech_enabled() {
+                            if engine.is_none()
+                                || settings.stt_mode == SttMode::Deepgram
+                                || had_engine_error
+                            {
+                                match build_engine(&settings, &binds) {
+                                    Ok(eng) => {
+                                        engine = Some(eng);
+                                        engine_error = None;
+                                        matcher.clear_spans();
+                                    }
+                                    Err(err) => {
+                                        engine = None;
+                                        engine_error = Some(err);
+                                    }
+                                }
+                            }
+                        } else {
+                            // `sound_only` mode: allow listening even without any speech model
+                            engine = None;
+                            engine_error = None;
+                        }
+                        if engine_error.is_none() {
+                            let ui_en = settings.ui_language.as_deref() == Some("en");
+                            match AudioCapture::start_ring(settings.input_device.as_deref(), ui_en) {
+                                Ok(pair) => {
+                                    active_capture = Some(pair);
+                                    denoiser.reset();
+                                    last_level_emit_at = None;
+                                    is_listening = true;
+                                    listening_flag.store(true, Ordering::Relaxed);
+                                    on_listening_change(true);
+                                }
+                                Err(err) => {
+                                    engine_error = Some(err);
+                                    is_listening = false;
+                                    listening_flag.store(false, Ordering::Relaxed);
+                                    on_listening_change(false);
+                                }
+                            }
+                        } else {
+                            is_listening = false;
+                            listening_flag.store(false, Ordering::Relaxed);
+                            on_listening_change(false);
+                        }
+                    } else {
+                        key_executor.cancel_all();
+                        drop(active_capture.take());
+                        if let Some(eng) = engine.as_mut() {
+                            eng.reset_stream();
+                        }
+                        sound_engine.reset_stream();
+                        denoiser.reset();
+                        if settings.stt_mode == SttMode::Deepgram {
+                            engine = None;
+                        }
+                        is_listening = false;
+                        listening_flag.store(false, Ordering::Relaxed);
+                        on_listening_change(false);
+                        if ui_visible.load(Ordering::Relaxed) {
+                            let _ = app.emit(
+                                "voice_level",
+                                VoiceLevelEvent {
+                                    rms: 0.0,
+                                    threshold: settings.noise_gate_rms,
+                                    above_gate: false,
+                                    listening: false,
+                                },
+                            );
+                        }
+                    }
+                    emit_status(
+                        &app,
+                        is_listening,
+                        &settings,
+                        engine.as_deref(),
+                        engine_error.as_deref(),
+                        active_capture.as_ref().map(|(c, _)| c.device_name.as_str()),
+                    );
+                }
+                PipelineCommand::ReloadSoundEngine { binds: new_binds } => {
+                    binds = new_binds;
+                    sound_engine.reload(&app_data_dir, &model_roots, &binds);
+                    store_context(settings.all_binds_disabled, &enabled_folders, &phase2, &binds);
+                }
+                PipelineCommand::ReloadEngine {
+                    settings: new_settings,
+                    folders: new_folders,
+                    binds: new_binds,
+                } => {
+                    let device_changed = new_settings.input_device != settings.input_device;
+                    let just_disabled_all =
+                        !settings.all_binds_disabled && new_settings.all_binds_disabled;
+                    settings = new_settings;
+                    folders = new_folders;
+                    enabled_folders = enabled_folder_ids(&folders);
+                    phase2.prune_missing(&folders);
+                    binds = new_binds;
+                    matcher.update_binds(&binds);
+                    sound_engine.reload(&app_data_dir, &model_roots, &binds);
+                    store_context(settings.all_binds_disabled, &enabled_folders, &phase2, &binds);
+                    if just_disabled_all {
+                        key_executor.cancel_all();
+                    }
+
+                    if !settings.recognition_priority.speech_enabled() {
+                        engine = None;
+                        engine_error = None;
+                        matcher.clear_spans();
+                    } else if settings.stt_mode == SttMode::Local || is_listening {
+                        match build_engine(&settings, &binds) {
+                            Ok(eng) => {
+                                engine = Some(eng);
+                                engine_error = None;
+                                matcher.clear_spans();
+                            }
+                            Err(err) => {
+                                engine = None;
+                                engine_error = Some(err);
+                                matcher.clear_spans();
+                                if is_listening {
+                                    key_executor.cancel_all();
+                                    drop(active_capture.take());
+                                    is_listening = false;
+                                    listening_flag.store(false, Ordering::Relaxed);
+                                    on_listening_change(false);
+                                }
+                            }
+                        }
+                    }
+
+                    if is_listening && device_changed && engine_error.is_none() {
+                        drop(active_capture.take());
+                        let ui_en = settings.ui_language.as_deref() == Some("en");
+                        match AudioCapture::start_ring(settings.input_device.as_deref(), ui_en) {
+                            Ok(pair) => {
+                                active_capture = Some(pair);
+                                denoiser.reset();
+                            }
+                            Err(err) => {
+                                engine_error = Some(err);
+                                is_listening = false;
+                                listening_flag.store(false, Ordering::Relaxed);
+                                on_listening_change(false);
+                            }
+                        }
+                    }
+
+                    emit_status(
+                        &app,
+                        is_listening,
+                        &settings,
+                        engine.as_deref(),
+                        engine_error.as_deref(),
+                        active_capture.as_ref().map(|(c, _)| c.device_name.as_str()),
+                    );
+                }
+                PipelineCommand::UpdateConfig {
+                    settings: new_settings,
+                    folders: new_folders,
+                    binds: new_binds,
+                } => {
+                    let mode_changed = new_settings.stt_mode != settings.stt_mode;
+                    let priority_changed =
+                        new_settings.recognition_priority != settings.recognition_priority;
+                    let prev_speech_enabled = settings.recognition_priority.speech_enabled();
+                    let local_engine_changed = new_settings.local_engine != settings.local_engine;
+                    let prev_prec = settings.precision_for(settings.local_engine).to_string();
+                    let next_prec = new_settings
+                        .precision_for(new_settings.local_engine)
+                        .to_string();
+                    let precision_changed = prev_prec != next_prec;
+                    let device_changed = new_settings.input_device != settings.input_device;
+                    let lang_changed = new_settings.language != settings.language;
+                    let ui_lang_changed = new_settings.ui_language != settings.ui_language;
+                    let just_disabled_all =
+                        !settings.all_binds_disabled && new_settings.all_binds_disabled;
+                    let cloud_creds_changed = new_settings.deepgram_api_key
+                        != settings.deepgram_api_key
+                        || new_settings.deepgram_model != settings.deepgram_model
+                        || new_settings.groq_api_key != settings.groq_api_key
+                        || new_settings.groq_base_url != settings.groq_base_url
+                        || new_settings.groq_model != settings.groq_model;
+
+                    settings = new_settings;
+                    folders = new_folders;
+                    enabled_folders = enabled_folder_ids(&folders);
+                    phase2.prune_missing(&folders);
+                    binds = new_binds;
+                    let speech_enabled = settings.recognition_priority.speech_enabled();
+                    let sound_enabled = settings.recognition_priority.sound_enabled();
+                    matcher.update_binds(&binds);
+                    sound_engine.reload(&app_data_dir, &model_roots, &binds);
+                    store_context(settings.all_binds_disabled, &enabled_folders, &phase2, &binds);
+                    if just_disabled_all {
+                        key_executor.cancel_all();
+                    }
+                    if !settings.noise_suppression_enabled {
+                        denoiser.reset();
+                    }
+                    if !sound_enabled {
+                        sound_engine.reset_stream();
+                    }
+                    if priority_changed {
+                        sound_claimed_until = None;
+                        speech_sound_suppress_until = None;
+                    }
+
+                    let lang_requires_reload = lang_changed
+                        && (settings.stt_mode != SttMode::Local
+                            || !settings.local_engine.is_multilingual());
+
+                    let need_rebuild = speech_enabled
+                        && (!prev_speech_enabled
+                            || mode_changed
+                            || local_engine_changed
+                            || precision_changed
+                            || lang_requires_reload
+                            || cloud_creds_changed
+                            || (settings.stt_mode == SttMode::Local && engine.is_none()));
+
+                    if !speech_enabled {
+                        engine = None;
+                        engine_error = None;
+                        matcher.clear_spans();
+                    } else if need_rebuild {
+                        if settings.stt_mode == SttMode::Local || is_listening {
+                            match build_engine(&settings, &binds) {
+                                Ok(eng) => {
+                                    engine = Some(eng);
+                                    engine_error = None;
+                                    matcher.clear_spans();
+                                }
+                                Err(err) => {
+                                    engine = None;
+                                    engine_error = Some(err);
+                                    matcher.clear_spans();
+                                    if is_listening {
+                                        key_executor.cancel_all();
+                                        drop(active_capture.take());
+                                        is_listening = false;
+                                        listening_flag.store(false, Ordering::Relaxed);
+                                        on_listening_change(false);
+                                    }
+                                }
+                            }
+                        } else {
+                            engine = None;
+                            engine_error = None;
+                            matcher.clear_spans();
+                        }
+                    } else if let Some(eng) = engine.as_mut() {
+                        if ui_lang_changed
+                            || settings.stt_mode == SttMode::Local
+                            || settings.stt_mode == SttMode::Groq
+                        {
+                            if let Err(err) = eng.update_config(&settings, &binds) {
+                                engine_error = Some(err);
+                            }
+                        }
+                    }
+
+                    if is_listening && device_changed && engine_error.is_none() {
+                        drop(active_capture.take());
+                        let ui_en = settings.ui_language.as_deref() == Some("en");
+                        match AudioCapture::start_ring(settings.input_device.as_deref(), ui_en) {
+                            Ok(pair) => {
+                                active_capture = Some(pair);
+                                denoiser.reset();
+                            }
+                            Err(err) => {
+                                engine_error = Some(err);
+                                is_listening = false;
+                                listening_flag.store(false, Ordering::Relaxed);
+                                on_listening_change(false);
+                            }
+                        }
+                    }
+
+                    emit_status(
+                        &app,
+                        is_listening,
+                        &settings,
+                        engine.as_deref(),
+                        engine_error.as_deref(),
+                        active_capture.as_ref().map(|(c, _)| c.device_name.as_str()),
+                    );
+                }
+            }
+        }
+
+        if shutting_down {
+            break;
+        }
+
+        // 2. Drain lock-free SPSC ring buffer directly in 10 ms causal frames (hot path strictly in Rust).
+        let mut drained = 0usize;
+        let mut pending_status_emit = false;
+        let mut latest_level: Option<(f32, bool)> = None;
+        let hold_active = settings.listen_mode == ListenMode::Always
+            || hold_key_down.load(Ordering::Relaxed);
+        let ptt_suppressed = settings.discord_ptt_suppression
+            && discord_ptt_down.load(Ordering::Relaxed);
+        let triggers_allowed = hold_active && !ptt_suppressed;
+
+        if is_listening {
+            let stream_err = active_capture
+                .as_ref()
+                .and_then(|(cap, _)| cap.take_stream_error());
+            if let Some(err) = stream_err {
+                key_executor.cancel_all();
+                drop(active_capture.take());
+                sound_engine.reset_stream();
+                denoiser.reset();
+                is_listening = false;
+                listening_flag.store(false, Ordering::Relaxed);
+                on_listening_change(false);
+                engine_error = Some(err);
+                pending_status_emit = true;
+            } else if active_capture
+                .as_ref()
+                .map_or(false, |(cap, _)| cap.should_fallback_to_default_buffer())
+            {
+                drop(active_capture.take());
+                let ui_en = settings.ui_language.as_deref() == Some("en");
+                match AudioCapture::start_ring_with_buffer_mode(
+                    settings.input_device.as_deref(),
+                    ui_en,
+                    true,
+                ) {
+                    Ok(pair) => {
+                        active_capture = Some(pair);
+                        denoiser.reset();
+                    }
+                    Err(err) => {
+                        key_executor.cancel_all();
+                        sound_engine.reset_stream();
+                        denoiser.reset();
+                        is_listening = false;
+                        listening_flag.store(false, Ordering::Relaxed);
+                        on_listening_change(false);
+                        engine_error = Some(err);
+                        pending_status_emit = true;
+                    }
+                }
+            }
+        }
+
+        if is_listening {
+            if let Some((_, consumer)) = active_capture.as_mut() {
+                drained = consumer.drain_frames(FRAME_HOP_SAMPLES, |raw_slice, raw_rms, captured_at| {
+                    let frame_t0 = Instant::now();
+                    // Load immutable RecognitionContext snapshot atomically (never resets audio buffer).
+                    let ctx = context.load();
+
+                    // Optional causal denoiser (disabled by default so clicks/whistles pass untouched).
+                    let frame: &[f32] = if settings.noise_suppression_enabled {
+                        denoiser.process_frame(raw_slice, &mut denoised_buf);
+                        denoised_buf.as_slice()
+                    } else {
+                        raw_slice
+                    };
+                    let rms = if settings.noise_suppression_enabled {
+                        crate::audio::compute_rms(frame)
+                    } else {
+                        raw_rms
+                    };
+                    let above_gate = rms >= settings.noise_gate_rms;
+
+                    // If UI is recording a custom sound sample, tap raw live chunks and skip triggers.
+                    if let Some(rec_tx) = sample_recorder.as_ref() {
+                        match rec_tx.try_send(AudioChunk {
+                            samples: raw_slice.to_vec(),
+                            rms: raw_rms,
+                            captured_at,
+                        }) {
+                            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                                sample_recorder = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let sample_recording = sample_recorder.is_some();
+
+                    let mode = settings.recognition_priority;
+                    let speech_enabled = mode.speech_enabled();
+                    let sound_enabled = mode.sound_enabled();
+                    let sound_first = mode == RecognitionPriority::SoundFirst;
+                    let sound_only = mode == RecognitionPriority::SoundOnly;
+                    let mut sound_matched_now = false;
+                    let mut phase2_changed = false;
+
+                    // A. Sound-first / Sound-only: run causal OnlineDtw + KeywordGate on EVERY 10 ms frame!
+                    // Keystrokes are enqueued into the FIFO thread BEFORE emitting UI events.
+                    if (sound_first || sound_only) && !sample_recording && sound_engine.has_triggers()
+                    {
+                        let hits = sound_engine.process_streaming(
+                            frame,
+                            ctx.all_binds_disabled,
+                            &ctx.enabled_folders,
+                            &ctx.phase2_active,
+                            &ctx.sound_thresholds,
+                            triggers_allowed,
+                        );
+                        if !hits.is_empty() {
+                            let (accepted, p2_chg) = dispatch_sound_batch(
+                                &app,
+                                &key_executor,
+                                &settings,
+                                &folders,
+                                &mut phase2,
+                                &ui_visible,
+                                hits,
+                            );
+                            if accepted {
+                                sound_matched_now = true;
+                            }
+                            if p2_chg {
+                                phase2_changed = true;
+                            }
+                            if sound_matched_now && speech_enabled {
+                                sound_claimed_until = Some(
+                                    Instant::now() + Duration::from_millis(SOUND_CLAIM_DEDUP_MS),
+                                );
+                                if let Some(eng) = engine.as_mut() {
+                                    eng.reset_stream();
+                                }
+                            }
+                        }
+                    }
+
+                    // B. Speech branch (completely bypassed in `sound_only` mode or while Hold/PTT gates it)
+                    let mut speech_matched_now = false;
+                    let sound_claim_active =
+                        sound_claimed_until.map_or(false, |until| Instant::now() < until);
+                    if speech_enabled && !sound_matched_now && triggers_allowed {
+                        if let Some(eng) = engine.as_mut() {
+                            match eng.process_chunk(frame, above_gate, captured_at) {
+                                Ok(transcripts) => {
+                                    if !sound_claim_active {
+                                        let (matched, p2_chg) = handle_transcripts(
+                                            &app,
+                                            eng.as_mut(),
+                                            &mut matcher,
+                                            &mut last_any_trigger_time,
+                                            &key_executor,
+                                            &settings,
+                                            &folders,
+                                            &ctx,
+                                            &mut phase2,
+                                            &ui_visible,
+                                            transcripts,
+                                        );
+                                        speech_matched_now = matched;
+                                        if p2_chg {
+                                            phase2_changed = true;
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    engine_error = Some(err);
+                                    pending_status_emit = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if speech_matched_now {
+                        speech_sound_suppress_until = Some(
+                            Instant::now() + Duration::from_millis(SPEECH_CLAIM_SOUND_SUPPRESS_MS),
+                        );
+                    }
+
+                    // C. Speech-first: still advance OnlineDtw on every 10 ms frame so combo word
+                    // boundaries are never lost; suppress emission only while speech/PTT/Hold gates it.
+                    if mode == RecognitionPriority::SpeechFirst
+                        && sound_enabled
+                        && !sample_recording
+                        && sound_engine.has_triggers()
+                    {
+                        let speech_busy = engine
+                            .as_deref()
+                            .map_or(false, |e| e.is_speech_active());
+                        let speech_suppressed = speech_sound_suppress_until
+                            .map_or(false, |until| Instant::now() < until);
+                        let allow_emit = triggers_allowed
+                            && !speech_matched_now
+                            && !speech_busy
+                            && !speech_suppressed;
+                        let hits = sound_engine.process_streaming(
+                            frame,
+                            ctx.all_binds_disabled,
+                            &ctx.enabled_folders,
+                            &ctx.phase2_active,
+                            &ctx.sound_thresholds,
+                            allow_emit,
+                        );
+                        if !hits.is_empty() {
+                            let (any_accepted, p2_chg) = dispatch_sound_batch(
+                                &app,
+                                &key_executor,
+                                &settings,
+                                &folders,
+                                &mut phase2,
+                                &ui_visible,
+                                hits,
+                            );
+                            if p2_chg {
+                                phase2_changed = true;
+                            }
+                            if any_accepted {
+                                sound_claimed_until = Some(
+                                    Instant::now() + Duration::from_millis(SOUND_CLAIM_DEDUP_MS),
+                                );
+                            }
+                        }
+                    }
+
+                    // Atomically swap RecognitionContext on Phase 2 transitions without clearing audio buffers.
+                    if phase2_changed {
+                        store_context(settings.all_binds_disabled, &enabled_folders, &phase2, &binds);
+                    }
+
+                    diag_frame_sum_us += frame_t0.elapsed().as_micros() as u64;
+                    diag_frame_count += 1;
+                    latest_level = Some((rms, above_gate));
+                });
+            }
+        }
+
+        // D. Emit `voice_level` strictly AFTER draining & dispatching all hot-path frames (25 FPS cap).
+        if let Some((rms, above_gate)) = latest_level {
+            if ui_visible.load(Ordering::Relaxed)
+                && last_level_emit_at.map_or(true, |t| t.elapsed() >= VOICE_LEVEL_INTERVAL)
+            {
+                last_level_emit_at = Some(Instant::now());
+                let _ = app.emit(
+                    "voice_level",
+                    VoiceLevelEvent {
+                        rms,
+                        threshold: settings.noise_gate_rms,
+                        above_gate,
+                        listening: is_listening,
+                    },
+                );
+            }
+        }
+
+        if pending_status_emit {
+            emit_status(
+                &app,
+                is_listening,
+                &settings,
+                engine.as_deref(),
+                engine_error.as_deref(),
+                active_capture.as_ref().map(|(c, _)| c.device_name.as_str()),
+            );
+        }
+
+        // 3. Periodic Phase 2 expiration, cloud flush (25 ms), and latency diagnostics (500 ms).
+        if last_tick_at.elapsed() >= IDLE_POLL_TIMEOUT {
+            last_tick_at = Instant::now();
+            if phase2.expire_due(&app, &folders) {
+                store_context(settings.all_binds_disabled, &enabled_folders, &phase2, &binds);
+            }
+            if is_listening
+                && triggers_allowed
+                && settings.recognition_priority.speech_enabled()
+                && settings.stt_mode != SttMode::Local
+            {
+                let sound_claim_active =
+                    sound_claimed_until.map_or(false, |until| Instant::now() < until);
+                if !sound_claim_active {
+                    let ctx = context.load();
+                    if let Some(eng) = engine.as_mut() {
+                        match eng.process_chunk(&[], false, Instant::now()) {
+                            Ok(transcripts) if !transcripts.is_empty() => {
+                                let (matched, p2_chg) = handle_transcripts(
+                                    &app,
+                                    eng.as_mut(),
+                                    &mut matcher,
+                                    &mut last_any_trigger_time,
+                                    &key_executor,
+                                    &settings,
+                                    &folders,
+                                    &ctx,
+                                    &mut phase2,
+                                    &ui_visible,
+                                    transcripts,
+                                );
+                                if p2_chg {
+                                    store_context(
+                                        settings.all_binds_disabled,
+                                        &enabled_folders,
+                                        &phase2,
+                                        &binds,
+                                    );
+                                }
+                                if matched {
+                                    speech_sound_suppress_until = Some(
+                                        Instant::now()
+                                            + Duration::from_millis(SPEECH_CLAIM_SOUND_SUPPRESS_MS),
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                engine_error = Some(err);
+                                emit_status(
+                                    &app,
+                                    is_listening,
+                                    &settings,
+                                    Some(eng.as_ref()),
+                                    engine_error.as_deref(),
+                                    active_capture.as_ref().map(|(c, _)| c.device_name.as_str()),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        if last_diag_emit_at.elapsed() >= DIAGNOSTICS_INTERVAL {
+            last_diag_emit_at = Instant::now();
+            let avg_ms = if diag_frame_count > 0 {
+                (diag_frame_sum_us as f32) / (diag_frame_count as f32) / 1000.0
+            } else {
+                0.0
+            };
+            diag_frame_sum_us = 0;
+            diag_frame_count = 0;
+            if ui_visible.load(Ordering::Relaxed) {
+                let buf_ms = active_capture
+                    .as_ref()
+                    .map_or(0.0, |(_, c)| c.buffered_ms());
+                let active_mode_label = if settings.recognition_priority == RecognitionPriority::SoundOnly {
+                    "Instant (Online DTW)".to_string()
+                } else if settings.stt_mode == SttMode::Local {
+                    match settings.local_engine {
+                        LocalEngineId::Kws => "Fast Words (KWS)".to_string(),
+                        LocalEngineId::GigaamParakeet => "Accurate (GigaAM / Parakeet)".to_string(),
+                        LocalEngineId::Whisper => "Whisper Base".to_string(),
+                    }
+                } else {
+                    engine.as_deref().map_or("Cloud", |e| e.name()).to_string()
+                };
+                let ctx = context.load();
+                let (best_dtw_name, best_dtw_score) = sound_engine.take_window_best();
+                let dtw_templates_loaded = sound_engine.trigger_count();
+                let _ = app.emit(
+                    "pipeline_diagnostics",
+                    PipelineDiagnosticsEvent {
+                        dsp_engine_ms: avg_ms,
+                        buffer_ms: buf_ms,
+                        queue_len: key_executor.queue_len(),
+                        hold_active,
+                        ptt_suppressed,
+                        listening: is_listening,
+                        active_mode_label,
+                        context_generation: ctx.generation,
+                        best_dtw_name,
+                        best_dtw_score,
+                        dtw_templates_loaded,
+                    },
+                );
+            }
+        }
+
+        // 4. Short wait only when ring buffer is empty (<= 2 ms wakeup while listening, 0% spin).
+        if is_listening && drained == 0 {
+            if let Ok(cmd) = cmd_rx.recv_timeout(ACTIVE_POLL_TIMEOUT) {
+                deferred_cmd = Some(cmd);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_transcripts(
+    app: &AppHandle,
+    eng: &mut dyn SttEngine,
+    matcher: &mut BindMatcher,
+    last_any_trigger_time: &mut Option<Instant>,
+    key_executor: &KeyExecutor,
+    settings: &AppSettings,
+    folders: &[BindFolder],
+    ctx: &RecognitionContext,
+    phase2: &mut Phase2Tracker,
+    ui_visible: &AtomicBool,
+    transcripts: Vec<SttTranscript>,
+) -> (bool, bool) {
+    let engine_name = eng.name();
+    let visible = ui_visible.load(Ordering::Relaxed);
+    let mut any_speech_matched = false;
+    let mut phase2_changed = false;
+    let mut deferred_partials: Vec<SpeechPartialEvent> = Vec::new();
+    let mut deferred_key_events: Vec<KeyTriggeredEvent> = Vec::new();
+    let mut deferred_phase2: Vec<Phase2StateEvent> = Vec::new();
+
+    // Hot path first: match and enqueue ALL keypresses/macros before any IPC or stderr I/O.
+    for tr in transcripts {
+        let has_text = !tr.text.trim().is_empty();
+        if has_text && visible {
+            deferred_partials.push(SpeechPartialEvent {
+                text: tr.text.clone(),
+                is_final: tr.is_final,
+                engine: engine_name.to_string(),
+                latency_ms: tr.latency_ms,
+                utterance_ms: tr.utterance_ms,
+            });
+        }
+
+        if has_text && !ctx.all_binds_disabled {
+            if let Some(outcome) = matcher.match_text_with_span(
+                &tr.text,
+                settings,
+                &ctx.enabled_folders,
+                &ctx.phase2_active,
+                tr.span,
+            ) {
+                let (matched, is_dup_by_cd) = match outcome {
+                    MatchOutcome::Accepted(m) => (m, false),
+                    MatchOutcome::Duplicate(m) => (m, true),
+                };
+                any_speech_matched = true;
+                let speech_guard_ms = settings.cooldown_ms.min(GLOBAL_SPEECH_GUARD_MS);
+                let within_global = tr.span.is_none()
+                    && speech_guard_ms > 0
+                    && last_any_trigger_time
+                        .map_or(false, |t| t.elapsed() < Duration::from_millis(speech_guard_ms));
+                let is_duplicate = is_dup_by_cd || within_global;
+                let event_key = if is_duplicate {
+                    match matched.action_type {
+                        ActionType::Key => matched.key.clone(),
+                        ActionType::Macro => {
+                            format_macro_label(matched.macro_steps.as_deref().unwrap_or(&[]))
+                        }
+                        ActionType::Launch => {
+                            format_launch_label(matched.launch_target.as_deref().unwrap_or(""))
+                        }
+                    }
+                } else {
+                    let key_label = match matched.action_type {
+                        ActionType::Key => {
+                            let hold_ms = matched.hold_duration_ms.unwrap_or(settings.key_hold_ms);
+                            let _ = key_executor.trigger(&matched.key, hold_ms);
+                            matched.key.clone()
+                        }
+                        ActionType::Macro => {
+                            let steps = matched.macro_steps.clone().unwrap_or_default();
+                            let label = format_macro_label(&steps);
+                            let _ = key_executor.trigger_macro(steps);
+                            label
+                        }
+                        ActionType::Launch => {
+                            let target = matched.launch_target.clone().unwrap_or_default();
+                            let label = format_launch_label(&target);
+                            launch_target_async(target);
+                            label
+                        }
+                    };
+                    if matched.triggers_phase2 {
+                        if let Some(folder) = folders.iter().find(|f| f.id == matched.folder_id) {
+                            deferred_phase2.push(phase2.trigger_event(folder));
+                            phase2_changed = true;
+                        }
+                    }
+                    *last_any_trigger_time = Some(Instant::now());
+                    key_label
+                };
+                if visible {
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    deferred_key_events.push(KeyTriggeredEvent {
+                        bind_id: matched.bind_id,
+                        trigger_kind: TriggerType::Speech,
+                        action_type: matched.action_type,
+                        launch_target: matched.launch_target,
+                        phrase: matched.phrase,
+                        matched_text: tr.text.clone(),
+                        key: event_key,
+                        score: matched.score,
+                        latency_ms: tr.latency_ms,
+                        utterance_ms: tr.utterance_ms,
+                        engine: engine_name.to_string(),
+                        status: if is_duplicate { "DUPLICATE" } else { "ACCEPTED" },
+                        timestamp_ms: ts,
+                    });
+                }
+                if tr.should_reset_on_match {
+                    eng.reset_stream();
+                }
+            }
+        }
+    }
+
+    // Defer all IPC emissions strictly until after keystrokes/macros are enqueued.
+    for ev in deferred_phase2 {
+        let _ = app.emit("phase2_state", ev);
+    }
+    for ev in deferred_partials {
+        let _ = app.emit("speech_partial", ev);
+    }
+    for ev in deferred_key_events {
+        let _ = app.emit("key_triggered", ev);
+    }
+
+    (any_speech_matched, phase2_changed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_sound_batch(
+    app: &AppHandle,
+    key_executor: &KeyExecutor,
+    settings: &AppSettings,
+    folders: &[BindFolder],
+    phase2: &mut Phase2Tracker,
+    ui_visible: &AtomicBool,
+    hits: Vec<crate::sound_trigger::SoundMatch>,
+) -> (bool, bool) {
+    let visible = ui_visible.load(Ordering::Relaxed);
+    let mut any_accepted = false;
+    let mut phase2_changed = false;
+    let mut deferred_phase2: Vec<Phase2StateEvent> = Vec::new();
+    let mut deferred_key_events: Vec<KeyTriggeredEvent> = Vec::new();
+
+    for sm in hits {
+        let is_accepted = sm.status == "ACCEPTED";
+        if is_accepted {
+            any_accepted = true;
+        }
+        let event_key = if is_accepted {
+            let label = match sm.action_type {
+                ActionType::Key => {
+                    let hold_ms = sm.hold_duration_ms.unwrap_or(settings.key_hold_ms);
+                    let _ = key_executor.trigger(&sm.key, hold_ms);
+                    sm.key.clone()
+                }
+                ActionType::Macro => {
+                    let steps = sm.macro_steps.clone().unwrap_or_default();
+                    let label = format_macro_label(&steps);
+                    let _ = key_executor.trigger_macro(steps);
+                    label
+                }
+                ActionType::Launch => {
+                    let target = sm.launch_target.clone().unwrap_or_default();
+                    let label = format_launch_label(&target);
+                    launch_target_async(target);
+                    label
+                }
+            };
+            if sm.triggers_phase2 {
+                if let Some(folder) = folders.iter().find(|f| f.id == sm.folder_id) {
+                    deferred_phase2.push(phase2.trigger_event(folder));
+                    phase2_changed = true;
+                }
+            }
+            label
+        } else {
+            match sm.action_type {
+                ActionType::Key => sm.key.clone(),
+                ActionType::Macro => format_macro_label(sm.macro_steps.as_deref().unwrap_or(&[])),
+                ActionType::Launch => format_launch_label(sm.launch_target.as_deref().unwrap_or("")),
+            }
+        };
+        if visible {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            deferred_key_events.push(KeyTriggeredEvent {
+                bind_id: sm.bind_id,
+                trigger_kind: TriggerType::Sound,
+                action_type: sm.action_type,
+                launch_target: sm.launch_target,
+                phrase: sm.name,
+                matched_text: sm.matched_label,
+                key: event_key,
+                score: sm.score,
+                latency_ms: sm.latency_ms,
+                utterance_ms: Some(sm.utterance_ms),
+                engine: sm.engine_label.to_string(),
+                status: sm.status,
+                timestamp_ms: ts,
+            });
+        }
+    }
+
+    for ev in deferred_phase2 {
+        let _ = app.emit("phase2_state", ev);
+    }
+    for ev in deferred_key_events {
+        let _ = app.emit("key_triggered", ev);
+    }
+
+    (any_accepted, phase2_changed)
+}
+
+fn default_local_engine_label(engine: LocalEngineId, lang: Language) -> &'static str {
+    match engine {
+        LocalEngineId::Kws => "Sherpa KWS",
+        LocalEngineId::GigaamParakeet => match lang {
+            Language::Ru => "GigaAM v2",
+            Language::En => "Parakeet TDT",
+        },
+        LocalEngineId::Whisper => "Whisper Base",
+    }
+}
+
+fn emit_status(
+    app: &AppHandle,
+    listening: bool,
+    settings: &AppSettings,
+    engine: Option<&dyn SttEngine>,
+    error: Option<&str>,
+    device_name: Option<&str>,
+) {
+    let engine_label = if settings.recognition_priority == RecognitionPriority::SoundOnly {
+        if settings.ui_language.as_deref() == Some("en") {
+            "Sounds Only (DSP)".to_string()
+        } else {
+            "Только звуки (DSP)".to_string()
+        }
+    } else {
+        engine
+            .map(|e| e.name().to_string())
+            .unwrap_or_else(|| match settings.stt_mode {
+                SttMode::Local => default_local_engine_label(settings.local_engine, settings.language).to_string(),
+                SttMode::Deepgram => "Deepgram Live".to_string(),
+                SttMode::Groq => "Groq API".to_string(),
+            })
+    };
+    let _ = app.emit(
+        "engine_status",
+        EngineStatusEvent {
+            listening,
+            mode: settings.stt_mode,
+            language: settings.language,
+            local_engine: settings.local_engine,
+            engine_label,
+            ready: error.is_none(),
+            error: error.map(|s| s.to_string()),
+            device_name: device_name.map(|s| s.to_string()),
+        },
+    );
+}
+
+// ============================================================================
+// Local Engine Dispatcher
+// ============================================================================
+
+fn build_local_engine(
+    app_data_dir: &Path,
+    model_roots: &[PathBuf],
+    settings: &AppSettings,
+    binds: &[BindEntry],
+) -> Result<Box<dyn SttEngine>, String> {
+    match settings.local_engine {
+        LocalEngineId::Kws => Ok(Box::new(LocalKwsEngine::new(
+            app_data_dir,
+            model_roots,
+            settings,
+            binds,
+        )?)),
+        LocalEngineId::GigaamParakeet | LocalEngineId::Whisper => {
+            Ok(Box::new(LocalVadOfflineEngine::new(
+                app_data_dir,
+                model_roots,
+                settings,
+                binds,
+            )?))
+        }
+    }
+}
+
+fn missing_model_msg(ui_en: bool, title: &str, lang: &str, precision: &str) -> String {
+    if ui_en {
+        format!("{title} model ({lang}, {}) is not downloaded. Download it in Settings.", precision.to_uppercase())
+    } else {
+        format!("Модель {title} ({lang}, {}) не скачана. Загрузите её в Настройках.", precision.to_uppercase())
+    }
+}
+
+// ============================================================================
+// 1. Keyword Spotter Engine (KWS + Auto-generated keywords.txt)
+// ============================================================================
+
+struct LocalKwsEngine {
+    files: ResolvedTransducerFiles,
+    vocab: TokenVocabulary,
+    spotter: Option<(KeywordSpotter, OnlineStream)>,
+    language: Language,
+    keywords_score: f32,
+    keywords_buf: String,
+    pre_roll: VecDeque<Vec<f32>>,
+    hangover_chunks: usize,
+    speech_started_at: Option<Instant>,
+    total_samples_fed: u64,
+    span_start_sample: u64,
+}
+
+impl LocalKwsEngine {
+    fn new(
+        app_data_dir: &Path,
+        model_roots: &[PathBuf],
+        settings: &AppSettings,
+        binds: &[BindEntry],
+    ) -> Result<Self, String> {
+        let ui_en = settings.ui_language.as_deref() == Some("en");
+        let lang_str = settings.language.as_str();
+        let prec = settings.precision_for(LocalEngineId::Kws);
+
+        let files = resolve_transducer_files(
+            app_data_dir,
+            model_roots,
+            LocalEngineId::Kws,
+            lang_str,
+            prec,
+        )
+        .ok_or_else(|| missing_model_msg(ui_en, "KWS", &lang_str.to_uppercase(), prec))?;
+
+        let vocab = TokenVocabulary::load(&files.tokens)?;
+        let keywords_buf = build_kws_keywords_buf(&vocab, settings.language, binds, settings.hotwords_score);
+
+        let spotter = if keywords_buf.trim().is_empty() {
+            None
+        } else {
+            let ks = Self::create_spotter(&files, &keywords_buf, settings.hotwords_score, ui_en)?;
+            let stream = ks.create_stream();
+            Some((ks, stream))
+        };
+
+        Ok(Self {
+            files,
+            vocab,
+            spotter,
+            language: settings.language,
+            keywords_score: settings.hotwords_score,
+            keywords_buf,
+            pre_roll: VecDeque::with_capacity(2),
+            hangover_chunks: 0,
+            speech_started_at: None,
+            total_samples_fed: 0,
+            span_start_sample: 0,
+        })
+    }
+
+    fn create_spotter(
+        files: &ResolvedTransducerFiles,
+        keywords_buf: &str,
+        keywords_score: f32,
+        ui_en: bool,
+    ) -> Result<KeywordSpotter, String> {
+        let mut cfg = KeywordSpotterConfig::default();
+        cfg.feat_config.sample_rate = 16000;
+        cfg.feat_config.feature_dim = 80;
+        cfg.model_config.transducer = OnlineTransducerModelConfig {
+            encoder: Some(files.encoder.to_string_lossy().to_string()),
+            decoder: Some(files.decoder.to_string_lossy().to_string()),
+            joiner: Some(files.joiner.to_string_lossy().to_string()),
+        };
+        cfg.model_config.tokens = Some(files.tokens.to_string_lossy().to_string());
+        cfg.model_config.num_threads = 1;
+        cfg.model_config.provider = Some("cpu".to_string());
+        cfg.max_active_paths = 4;
+        // Minimum trailing blanks so Fast Words emits immediately on the final phoneme without silence waits.
+        cfg.num_trailing_blanks = 0;
+        cfg.keywords_score = keywords_score.max(0.5);
+        cfg.keywords_threshold = 0.25;
+        cfg.keywords_buf = Some(keywords_buf.to_string());
+
+        KeywordSpotter::create(&cfg).ok_or_else(|| {
+            if ui_en {
+                "Failed to initialize Sherpa-ONNX Keyword Spotter".to_string()
+            } else {
+                "Не удалось инициализировать Sherpa-ONNX KWS".to_string()
+            }
+        })
+    }
+}
+
+impl SttEngine for LocalKwsEngine {
+    fn name(&self) -> &'static str {
+        "Sherpa KWS"
+    }
+
+    fn process_chunk(
+        &mut self,
+        samples_16k: &[f32],
+        above_gate: bool,
+        captured_at: Instant,
+    ) -> Result<Vec<SttTranscript>, String> {
+        if samples_16k.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Stream continuously into KWS without silence gating so back-to-back word combos
+        // never lose soft word onsets or wait for pauses between words.
+        let chunk_start = self.total_samples_fed;
+        self.total_samples_fed = self.total_samples_fed.saturating_add(samples_16k.len() as u64);
+        if above_gate && self.speech_started_at.is_none() {
+            self.speech_started_at = Some(captured_at);
+            self.span_start_sample = chunk_start;
+        }
+        if let Some((spotter, stream)) = self.spotter.as_ref() {
+            let t0 = Instant::now();
+            stream.accept_waveform(16000, samples_16k);
+            while spotter.is_ready(stream) {
+                spotter.decode(stream);
+            }
+
+            if let Some(res) = spotter.get_result(stream) {
+                let clean = clean_kws_keyword(&res.keyword);
+                if !clean.is_empty() {
+                    let latency_ms = t0.elapsed().as_millis() as u64;
+                    let utterance_ms = self
+                        .speech_started_at
+                        .map(|t| t.elapsed().as_millis() as u64);
+                    let end_sample = self.total_samples_fed;
+                    let start_sample = self.span_start_sample.min(end_sample.saturating_sub(1));
+                    // Reset only the KWS beam hypothesis (NOT the shared audio ring buffer).
+                    spotter.reset(stream);
+                    self.speech_started_at = None;
+                    self.hangover_chunks = 0;
+                    self.pre_roll.clear();
+                    self.span_start_sample = end_sample;
+                    return Ok(vec![SttTranscript {
+                        text: clean,
+                        is_final: true,
+                        latency_ms,
+                        utterance_ms,
+                        should_reset_on_match: false,
+                        span: Some((start_sample, end_sample)),
+                    }]);
+                }
+            }
+        }
+
+        Ok(Vec::new())
+    }
+
+    fn reset_stream(&mut self) {
+        if let Some((spotter, stream)) = self.spotter.as_ref() {
+            spotter.reset(stream);
+        }
+        self.speech_started_at = None;
+        self.hangover_chunks = 0;
+        self.pre_roll.clear();
+    }
+
+    fn update_config(&mut self, settings: &AppSettings, binds: &[BindEntry]) -> Result<(), String> {
+        let next_buf = build_kws_keywords_buf(&self.vocab, self.language, binds, settings.hotwords_score);
+        let changed = next_buf != self.keywords_buf
+            || (settings.hotwords_score - self.keywords_score).abs() > 0.01;
+        if !changed {
+            return Ok(());
+        }
+        let ui_en = settings.ui_language.as_deref() == Some("en");
+        self.keywords_buf = next_buf;
+        self.keywords_score = settings.hotwords_score;
+        self.spotter = if self.keywords_buf.trim().is_empty() {
+            None
+        } else {
+            let ks = Self::create_spotter(
+                &self.files,
+                &self.keywords_buf,
+                self.keywords_score,
+                ui_en,
+            )?;
+            let stream = ks.create_stream();
+            Some((ks, stream))
+        };
+        self.speech_started_at = None;
+        self.hangover_chunks = 0;
+        Ok(())
+    }
+}
+
+fn build_kws_keywords_buf(
+    vocab: &TokenVocabulary,
+    lang: Language,
+    binds: &[BindEntry],
+    score: f32,
+) -> String {
+    let mut lines = Vec::new();
+    let mut seen = HashSet::new();
+    let clamped_score = score.clamp(0.5, 10.0);
+
+    for bind in binds {
+        if !bind.enabled
+            || bind.trigger_type != TriggerType::Speech
+            || !bind.language.matches(lang)
+        {
+            continue;
+        }
+        let all_phrases = bind
+            .phrases
+            .iter()
+            .chain(bind.phase2_phrases.as_deref().unwrap_or(&[]).iter());
+        for phrase in all_phrases {
+            let Some(tokenized) = vocab.tokenize_phrase(phrase) else {
+                eprintln!(
+                    "[VoiceBind][kws] Skipping phrase {phrase:?} for {:?}: cannot segment with model tokens.txt",
+                    lang
+                );
+                continue;
+            };
+
+            let all_tokens_valid = tokenized
+                .split_whitespace()
+                .all(|tok| vocab.is_valid_token(tok));
+            if !all_tokens_valid {
+                eprintln!(
+                    "[VoiceBind][kws] Skipping phrase {phrase:?} for {:?}: contains invalid tokens",
+                    lang
+                );
+                continue;
+            }
+
+            if seen.insert(tokenized.clone()) {
+                let display = normalize_text(phrase)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join("_");
+                if display.is_empty() {
+                    lines.push(tokenized);
+                } else {
+                    lines.push(format!("{tokenized} :{clamped_score:.2} #0.25 @{display}"));
+                }
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn clean_kws_keyword(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('@')
+        .replace('\u{2581}', " ")
+        .replace('_', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// ============================================================================
+// 2. Shared Silero VAD + OfflineRecognizer (GigaAM v2 / Parakeet / Whisper)
+// ============================================================================
+
+const VAD_WINDOW_SIZE: usize = 512;
+const VAD_HANGOVER_SAMPLES: usize = 16_000 * 550 / 1000; // 550 ms trailing silence (> min_silence_duration 280 ms)
+const VAD_PRE_ROLL_SAMPLES: usize = 16_000 * 180 / 1000; // 180 ms pre-roll
+
+struct LocalVadOfflineEngine {
+    engine_id: LocalEngineId,
+    language: Language,
+    vad: VoiceActivityDetector,
+    recognizer: OfflineRecognizer,
+    pending_pcm: Vec<f32>,
+    pre_roll: VecDeque<f32>,
+    hangover_samples: usize,
+    speech_started_at: Option<Instant>,
+}
+
+impl LocalVadOfflineEngine {
+    fn new(
+        app_data_dir: &Path,
+        model_roots: &[PathBuf],
+        settings: &AppSettings,
+        _binds: &[BindEntry],
+    ) -> Result<Self, String> {
+        let ui_en = settings.ui_language.as_deref() == Some("en");
+        let engine_id = settings.local_engine;
+        let prec = settings.precision_for(engine_id);
+
+        let vad_path = resolve_silero_vad_path(app_data_dir, model_roots).ok_or_else(|| {
+            if ui_en {
+                "Silero VAD (silero_vad.onnx) is missing. Download the model in Settings to install it automatically.".to_string()
+            } else {
+                "Файл Silero VAD (silero_vad.onnx) не найден. Скачайте модель в Настройках — VAD докачается автоматически.".to_string()
+            }
+        })?;
+
+        let mut vad_cfg = VadModelConfig::default();
+        vad_cfg.silero_vad = SileroVadModelConfig {
+            model: Some(vad_path.to_string_lossy().to_string()),
+            threshold: 0.42,
+            min_silence_duration: 0.28,
+            min_speech_duration: 0.12,
+            window_size: VAD_WINDOW_SIZE as i32,
+            max_speech_duration: 8.0,
+        };
+        vad_cfg.sample_rate = 16000;
+        vad_cfg.num_threads = 1;
+        vad_cfg.provider = Some("cpu".to_string());
+
+        let vad = VoiceActivityDetector::create(&vad_cfg, 30.0).ok_or_else(|| {
+            if ui_en {
+                "Failed to initialize Silero VAD".to_string()
+            } else {
+                "Не удалось инициализировать Silero VAD".to_string()
+            }
+        })?;
+
+        let recognizer = Self::create_recognizer(app_data_dir, model_roots, settings, prec, ui_en)?;
+
+        Ok(Self {
+            engine_id,
+            language: settings.language,
+            vad,
+            recognizer,
+            pending_pcm: Vec::with_capacity(VAD_WINDOW_SIZE * 4),
+            pre_roll: VecDeque::with_capacity(VAD_PRE_ROLL_SAMPLES),
+            hangover_samples: 0,
+            speech_started_at: None,
+        })
+    }
+
+    fn create_recognizer(
+        app_data_dir: &Path,
+        model_roots: &[PathBuf],
+        settings: &AppSettings,
+        prec: &str,
+        ui_en: bool,
+    ) -> Result<OfflineRecognizer, String> {
+        let mut cfg = OfflineRecognizerConfig::default();
+        cfg.feat_config.sample_rate = 16000;
+        cfg.feat_config.feature_dim = 80;
+        // Gaming CPU tuning: strictly 1 CPU thread so ONNX Runtime never contends with game threads.
+        cfg.model_config.num_threads = 1;
+        cfg.model_config.provider = Some("cpu".to_string());
+        cfg.decoding_method = Some("greedy_search".to_string());
+
+        match settings.local_engine {
+            LocalEngineId::GigaamParakeet => match settings.language {
+                Language::Ru => {
+                    let eff = effective_precision(LocalEngineId::GigaamParakeet, "ru", prec);
+                    let files: ResolvedSingleModelFiles = resolve_single_model_files(
+                        app_data_dir,
+                        model_roots,
+                        LocalEngineId::GigaamParakeet,
+                        "ru",
+                        eff,
+                    )
+                    .ok_or_else(|| missing_model_msg(ui_en, "GigaAM v2", "RU", eff))?;
+
+                    cfg.feat_config.feature_dim = 64;
+                    cfg.model_config.nemo_ctc = OfflineNemoEncDecCtcModelConfig {
+                        model: Some(files.model.to_string_lossy().to_string()),
+                    };
+                    cfg.model_config.tokens = Some(files.tokens.to_string_lossy().to_string());
+                }
+                Language::En => {
+                    let files: ResolvedTransducerFiles = resolve_transducer_files(
+                        app_data_dir,
+                        model_roots,
+                        LocalEngineId::GigaamParakeet,
+                        "en",
+                        prec,
+                    )
+                    .ok_or_else(|| missing_model_msg(ui_en, "Parakeet TDT", "EN", prec))?;
+
+                    cfg.model_config.transducer = OfflineTransducerModelConfig {
+                        encoder: Some(files.encoder.to_string_lossy().to_string()),
+                        decoder: Some(files.decoder.to_string_lossy().to_string()),
+                        joiner: Some(files.joiner.to_string_lossy().to_string()),
+                    };
+                    cfg.model_config.model_type = Some("nemo_transducer".to_string());
+                    cfg.model_config.tokens = Some(files.tokens.to_string_lossy().to_string());
+                }
+            },
+            LocalEngineId::Whisper => {
+                let files: ResolvedWhisperFiles =
+                    resolve_whisper_files(app_data_dir, model_roots, prec)
+                        .ok_or_else(|| missing_model_msg(ui_en, "Whisper Base", "RU+EN", prec))?;
+
+                cfg.model_config.whisper = OfflineWhisperModelConfig {
+                    encoder: Some(files.encoder.to_string_lossy().to_string()),
+                    decoder: Some(files.decoder.to_string_lossy().to_string()),
+                    language: Some(String::new()), // auto-detect RU + EN
+                    task: Some("transcribe".to_string()),
+                    tail_paddings: -1,
+                    enable_token_timestamps: false,
+                    enable_segment_timestamps: false,
+                };
+                cfg.model_config.tokens = Some(files.tokens.to_string_lossy().to_string());
+            }
+            _ => {
+                return Err("Unsupported VAD offline engine".to_string());
+            }
+        }
+
+        let recognizer = OfflineRecognizer::create(&cfg).ok_or_else(|| {
+            if ui_en {
+                format!(
+                    "Failed to initialize {}",
+                    default_local_engine_label(settings.local_engine, settings.language)
+                )
+            } else {
+                format!(
+                    "Не удалось инициализировать {}",
+                    default_local_engine_label(settings.local_engine, settings.language)
+                )
+            }
+        })?;
+
+        // Warm up the ONNX Runtime session once with a short silent buffer so lazy arena
+        // allocations happen at load time instead of causing a first-command hitch in-game.
+        let warmup_pcm = [0.0f32; 8_000];
+        let warmup_stream = recognizer.create_stream();
+        warmup_stream.accept_waveform(16000, &warmup_pcm);
+        recognizer.decode(&warmup_stream);
+        eprintln!(
+            "[VoiceBind][onnx] Warmed up {} (provider=cpu, num_threads=1)",
+            default_local_engine_label(settings.local_engine, settings.language)
+        );
+
+        Ok(recognizer)
+    }
+
+    fn feed_vad_windows(&mut self) {
+        while self.pending_pcm.len() >= VAD_WINDOW_SIZE {
+            self.vad.accept_waveform(&self.pending_pcm[..VAD_WINDOW_SIZE]);
+            self.pending_pcm.drain(..VAD_WINDOW_SIZE);
+        }
+    }
+}
+
+impl SttEngine for LocalVadOfflineEngine {
+    fn name(&self) -> &'static str {
+        default_local_engine_label(self.engine_id, self.language)
+    }
+
+    fn process_chunk(
+        &mut self,
+        samples_16k: &[f32],
+        above_gate: bool,
+        captured_at: Instant,
+    ) -> Result<Vec<SttTranscript>, String> {
+        if samples_16k.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        if above_gate {
+            if self.speech_started_at.is_none() {
+                if !self.pre_roll.is_empty() {
+                    self.pending_pcm
+                        .extend_from_slice(self.pre_roll.make_contiguous());
+                    self.pre_roll.clear();
+                }
+                self.speech_started_at = Some(captured_at);
+            }
+            self.hangover_samples = VAD_HANGOVER_SAMPLES;
+            self.pending_pcm.extend_from_slice(samples_16k);
+            self.feed_vad_windows();
+        } else if self.hangover_samples > 0 {
+            self.hangover_samples = self.hangover_samples.saturating_sub(samples_16k.len());
+            self.pending_pcm.extend_from_slice(samples_16k);
+            self.feed_vad_windows();
+            if self.hangover_samples == 0 && self.vad.detected() {
+                self.vad.flush();
+            }
+        } else {
+            let overflow = (self.pre_roll.len() + samples_16k.len())
+                .saturating_sub(VAD_PRE_ROLL_SAMPLES);
+            for _ in 0..overflow {
+                self.pre_roll.pop_front();
+            }
+            self.pre_roll.extend(samples_16k.iter().copied());
+            self.pending_pcm.clear();
+            if !self.vad.detected() && self.vad.is_empty() {
+                self.speech_started_at = None;
+            }
+        }
+
+        let mut transcripts = Vec::new();
+        while !self.vad.is_empty() {
+            if let Some(seg) = self.vad.front() {
+                let seg_samples = seg.samples();
+                if !seg_samples.is_empty() {
+                    let t0 = Instant::now();
+                    let stream = self.recognizer.create_stream();
+                    stream.accept_waveform(16000, seg_samples);
+                    self.recognizer.decode(&stream);
+                    if let Some(res) = stream.get_result() {
+                        let clean = clean_offline_transcript(&res.text);
+                        if !clean.is_empty() {
+                            let latency_ms = t0.elapsed().as_millis() as u64;
+                            let seg_ms = (seg_samples.len() as u64 * 1000) / 16_000;
+                            transcripts.push(SttTranscript {
+                                text: clean,
+                                is_final: true,
+                                latency_ms,
+                                utterance_ms: Some(seg_ms),
+                                should_reset_on_match: false,
+                                span: None,
+                            });
+                        }
+                    }
+                }
+            }
+            self.vad.pop();
+        }
+
+        if self.hangover_samples == 0 && !above_gate && !self.vad.detected() {
+            self.speech_started_at = None;
+        }
+
+        Ok(transcripts)
+    }
+
+    fn reset_stream(&mut self) {
+        self.vad.clear();
+        self.vad.reset();
+        self.pending_pcm.clear();
+        self.pre_roll.clear();
+        self.hangover_samples = 0;
+        self.speech_started_at = None;
+    }
+
+    fn update_config(&mut self, settings: &AppSettings, _binds: &[BindEntry]) -> Result<(), String> {
+        self.language = settings.language;
+        Ok(())
+    }
+
+    fn is_speech_active(&self) -> bool {
+        self.vad.detected() || !self.vad.is_empty()
+    }
+}
+
+fn clean_offline_transcript(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("<|") {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 2..];
+        if let Some(end) = after_start.find("|>") {
+            rest = &after_start[end + 2..];
+        } else {
+            break;
+        }
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// ============================================================================
+// Tokenization of Hotwords / KWS against tokens.txt (BPE & Character models)
+// ============================================================================
+
+struct TokenVocabulary {
+    tokens: HashSet<String>,
+    uses_sentencepiece_space: bool,
+    prefer_uppercase: bool,
+}
+
+impl TokenVocabulary {
+    fn load(tokens_path: &Path) -> Result<Self, String> {
+        let raw = fs::read_to_string(tokens_path)
+            .map_err(|e| format!("Failed to read {}: {e}", tokens_path.display()))?;
+        let mut tokens = HashSet::new();
+        let mut sp_count = 0usize;
+        let mut upper_count = 0usize;
+        let mut lower_count = 0usize;
+
+        for line in raw.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some((tok, _id)) = line.rsplit_once(char::is_whitespace) {
+                let tok = tok.trim();
+                if tok.is_empty()
+                    || tok.starts_with(['<', '#', ':', '@'])
+                    || tok.chars().any(char::is_whitespace)
+                {
+                    continue;
+                }
+                if tok.starts_with('\u{2581}') {
+                    sp_count += 1;
+                }
+                for ch in tok.chars() {
+                    if ch.is_alphabetic() {
+                        if ch.is_uppercase() {
+                            upper_count += 1;
+                        } else if ch.is_lowercase() {
+                            lower_count += 1;
+                        }
+                    }
+                }
+                tokens.insert(tok.to_string());
+            }
+        }
+
+        Ok(Self {
+            tokens,
+            uses_sentencepiece_space: sp_count > 0,
+            prefer_uppercase: upper_count > lower_count,
+        })
+    }
+
+    fn is_valid_token(&self, tok: &str) -> bool {
+        !tok.is_empty()
+            && !tok.starts_with(['<', '#', ':', '@'])
+            && !tok.chars().any(char::is_whitespace)
+            && self.tokens.contains(tok)
+    }
+
+    fn tokenize_phrase(&self, phrase: &str) -> Option<String> {
+        let cleaned = normalize_text(phrase);
+        if cleaned.is_empty() {
+            return None;
+        }
+        let mut out_tokens = Vec::new();
+        for word in cleaned.split_whitespace() {
+            let cased = if self.prefer_uppercase {
+                word.to_uppercase()
+            } else {
+                word.to_lowercase()
+            };
+            let segmented = if self.uses_sentencepiece_space {
+                let target = format!("\u{2581}{cased}");
+                self.dp_segment(&target).or_else(|| self.dp_segment(&cased))
+            } else {
+                self.dp_segment(&cased)
+            }?;
+            out_tokens.extend(segmented);
+        }
+        if out_tokens.is_empty() {
+            None
+        } else {
+            Some(out_tokens.join(" "))
+        }
+    }
+
+    fn dp_segment(&self, input: &str) -> Option<Vec<String>> {
+        let chars: Vec<(usize, char)> = input.char_indices().collect();
+        let n = chars.len();
+        if n == 0 {
+            return Some(Vec::new());
+        }
+        let byte_pos = |idx: usize| -> usize {
+            if idx < n {
+                chars[idx].0
+            } else {
+                input.len()
+            }
+        };
+
+        let mut dp: Vec<Option<(usize, usize)>> = vec![None; n + 1];
+        dp[n] = Some((0, n));
+
+        for i in (0..n).rev() {
+            let start_byte = byte_pos(i);
+            let mut best: Option<(usize, usize)> = None;
+            for j in ((i + 1)..=n).rev() {
+                let end_byte = byte_pos(j);
+                let sub = &input[start_byte..end_byte];
+                if self.tokens.contains(sub) {
+                    if let Some((next_count, _)) = dp[j] {
+                        let cand_count = next_count + 1;
+                        if best.map_or(true, |(b_count, _)| cand_count < b_count) {
+                            best = Some((cand_count, j));
+                        }
+                    }
+                }
+            }
+            dp[i] = best;
+        }
+
+        dp[0]?;
+        let mut res = Vec::new();
+        let mut idx = 0;
+        while idx < n {
+            let (_, next_idx) = dp[idx]?;
+            res.push(input[byte_pos(idx)..byte_pos(next_idx)].to_string());
+            idx = next_idx;
+        }
+        Some(res)
+    }
+}
+
+// ============================================================================
+// Fast Exact + Fuzzy Bind Matcher (`strsim`)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct CompiledBind {
+    bind_id: String,
+    folder_id: String,
+    triggers_phase2: bool,
+    phase_scope: PhaseScope,
+    action_type: ActionType,
+    launch_target: Option<String>,
+    macro_steps: Option<Vec<MacroStep>>,
+    key: String,
+    language: crate::config::BindLanguage,
+    cooldown_ms: Option<u64>,
+    hold_duration_ms: Option<u64>,
+    custom_threshold: Option<f32>,
+    phrases: Vec<(String, String, usize)>,
+    phase2_phrases: Vec<(String, String, usize)>,
+}
+
+#[derive(Debug, Clone)]
+pub enum MatchOutcome {
+    Accepted(BindMatch),
+    Duplicate(BindMatch),
+}
+
+#[derive(Debug, Clone)]
+pub struct BindMatch {
+    pub bind_id: String,
+    pub folder_id: String,
+    pub triggers_phase2: bool,
+    pub action_type: ActionType,
+    pub launch_target: Option<String>,
+    pub macro_steps: Option<Vec<MacroStep>>,
+    pub phrase: String,
+    pub key: String,
+    pub hold_duration_ms: Option<u64>,
+    pub score: f64,
+}
+
+pub struct BindMatcher {
+    compiled: Vec<CompiledBind>,
+    cooldowns: HashMap<String, Instant>,
+    last_accepted_spans: HashMap<String, (u64, u64)>,
+}
+
+impl BindMatcher {
+    pub fn new(binds: &[BindEntry]) -> Self {
+        let mut m = Self {
+            compiled: Vec::new(),
+            cooldowns: HashMap::new(),
+            last_accepted_spans: HashMap::new(),
+        };
+        m.update_binds(binds);
+        m
+    }
+
+    pub fn clear_spans(&mut self) {
+        self.last_accepted_spans.clear();
+    }
+
+    pub fn update_binds(&mut self, binds: &[BindEntry]) {
+        let compile_phrases = |list: &[String]| -> Vec<(String, String, usize)> {
+            list.iter()
+                .filter_map(|orig| {
+                    let norm = normalize_text(orig);
+                    if norm.is_empty() {
+                        None
+                    } else {
+                        let wc = norm.split_whitespace().count();
+                        Some((orig.clone(), norm, wc))
+                    }
+                })
+                .collect()
+        };
+        self.compiled = binds
+            .iter()
+            .filter(|b| b.enabled && b.trigger_type == TriggerType::Speech)
+            .map(|b| {
+                let phrases = compile_phrases(&b.phrases);
+                let phase2_phrases = b
+                    .phase2_phrases
+                    .as_deref()
+                    .map(compile_phrases)
+                    .unwrap_or_default();
+                CompiledBind {
+                    bind_id: b.id.clone(),
+                    folder_id: b
+                        .folder_id
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_FOLDER_ID.to_string()),
+                    triggers_phase2: b.triggers_phase2,
+                    phase_scope: b.phase_scope,
+                    action_type: b.action_type,
+                    launch_target: b.launch_target.clone(),
+                    macro_steps: b.macro_steps.clone(),
+                    key: b.key.clone(),
+                    language: b.language,
+                    cooldown_ms: b.cooldown_ms,
+                    hold_duration_ms: b.hold_duration_ms,
+                    custom_threshold: b.threshold.map(|v| v.clamp(0.40, 0.98)),
+                    phrases,
+                    phase2_phrases,
+                }
+            })
+            .collect();
+    }
+
+    pub fn match_text(
+        &mut self,
+        raw_text: &str,
+        settings: &AppSettings,
+        enabled_folders: &HashSet<String>,
+        phase2_active: &HashSet<String>,
+    ) -> Option<BindMatch> {
+        match self.match_text_with_status(raw_text, settings, enabled_folders, phase2_active) {
+            Some(MatchOutcome::Accepted(m)) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn match_text_with_status(
+        &mut self,
+        raw_text: &str,
+        settings: &AppSettings,
+        enabled_folders: &HashSet<String>,
+        phase2_active: &HashSet<String>,
+    ) -> Option<MatchOutcome> {
+        self.match_text_with_span(raw_text, settings, enabled_folders, phase2_active, None)
+    }
+
+    /// Interval-aware match: when `span = Some((start_sample, end_sample))` is provided
+    /// (from streaming Fast Words / KWS), repeated identical words (e.g. «бласт бласт»)
+    /// are accepted immediately whenever their sample intervals do not overlap.
+    pub fn match_text_with_span(
+        &mut self,
+        raw_text: &str,
+        settings: &AppSettings,
+        enabled_folders: &HashSet<String>,
+        phase2_active: &HashSet<String>,
+        span: Option<(u64, u64)>,
+    ) -> Option<MatchOutcome> {
+        if settings.all_binds_disabled {
+            return None;
+        }
+        let norm_text = normalize_text(raw_text);
+        if norm_text.is_empty() {
+            return None;
+        }
+        let words: Vec<&str> = norm_text.split_whitespace().collect();
+        if words.is_empty() {
+            return None;
+        }
+
+        let multilingual_active =
+            settings.stt_mode == SttMode::Local && settings.local_engine.is_multilingual();
+        let now = Instant::now();
+        let global_threshold = settings.fuzzy_threshold as f64;
+        let mut best: Option<(BindMatch, usize, bool)> = None;
+
+        for bind in &self.compiled {
+            if !enabled_folders.contains(&bind.folder_id) {
+                continue;
+            }
+            let in_p2 = phase2_active.contains(&bind.folder_id);
+            let scope_ok = match bind.phase_scope {
+                PhaseScope::Both => true,
+                PhaseScope::Phase1 => !in_p2,
+                PhaseScope::Phase2 => in_p2,
+            };
+            if !scope_ok {
+                continue;
+            }
+            if !multilingual_active && !bind.language.matches(settings.language) {
+                continue;
+            }
+            let on_cooldown = if let Some((s, e)) = span {
+                let overlaps_prev = self
+                    .last_accepted_spans
+                    .get(&bind.bind_id)
+                    .map_or(false, |&(ps, pe)| s < pe && ps < e);
+                let launch_cd = bind.action_type == ActionType::Launch
+                    && self
+                        .cooldowns
+                        .get(&bind.bind_id)
+                        .map_or(false, |&until| now < until);
+                overlaps_prev || launch_cd
+            } else {
+                self.cooldowns
+                    .get(&bind.bind_id)
+                    .map_or(false, |&until| now < until)
+            };
+            let threshold = bind
+                .custom_threshold
+                .map_or(global_threshold, |v| v as f64);
+
+            let active_phrases = if in_p2 && !bind.phase2_phrases.is_empty() {
+                &bind.phase2_phrases
+            } else {
+                &bind.phrases
+            };
+
+            for (orig_phrase, norm_phrase, wc) in active_phrases {
+                if *wc == 0 {
+                    continue;
+                }
+                let mut best_phrase_score = 0.0f64;
+
+                if norm_text == *norm_phrase
+                    || contains_whole_phrase(&words, norm_phrase, *wc)
+                {
+                    best_phrase_score = 1.0;
+                } else if words.len() >= *wc {
+                    for start in (0..=words.len() - *wc).rev() {
+                        let window = words[start..start + *wc].join(" ");
+                        let sim = normalized_levenshtein(&window, norm_phrase);
+                        if sim > best_phrase_score {
+                            best_phrase_score = sim;
+                        }
+                        if best_phrase_score >= 0.999 {
+                            break;
+                        }
+                    }
+                } else if *wc == 1 && words.len() == 1 {
+                    best_phrase_score = normalized_levenshtein(words[0], norm_phrase);
+                }
+
+                if best_phrase_score >= threshold {
+                    let replace = match &best {
+                        None => true,
+                        Some((prev, prev_len, prev_cd)) => {
+                            (!on_cooldown && *prev_cd)
+                                || (on_cooldown == *prev_cd
+                                    && (best_phrase_score > prev.score + 1e-6
+                                        || ((best_phrase_score - prev.score).abs() < 1e-6
+                                            && norm_phrase.chars().count() > *prev_len)))
+                        }
+                    };
+                    if replace {
+                        best = Some((
+                            BindMatch {
+                                bind_id: bind.bind_id.clone(),
+                                folder_id: bind.folder_id.clone(),
+                                triggers_phase2: bind.triggers_phase2,
+                                action_type: bind.action_type,
+                                launch_target: bind.launch_target.clone(),
+                                macro_steps: bind.macro_steps.clone(),
+                                phrase: orig_phrase.clone(),
+                                key: bind.key.clone(),
+                                hold_duration_ms: bind.hold_duration_ms,
+                                score: best_phrase_score,
+                            },
+                            norm_phrase.chars().count(),
+                            on_cooldown,
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some((matched, _, on_cooldown)) = best {
+            if on_cooldown {
+                return Some(MatchOutcome::Duplicate(matched));
+            }
+            let base_cd = self
+                .compiled
+                .iter()
+                .find(|b| b.bind_id == matched.bind_id)
+                .and_then(|b| b.cooldown_ms)
+                .unwrap_or(settings.cooldown_ms);
+            let cooldown_ms = if matched.action_type == ActionType::Launch {
+                base_cd.max(MIN_LAUNCH_COOLDOWN_MS)
+            } else {
+                base_cd
+            };
+            self.cooldowns.insert(
+                matched.bind_id.clone(),
+                now + Duration::from_millis(cooldown_ms),
+            );
+            if let Some(sp) = span {
+                self.last_accepted_spans.insert(matched.bind_id.clone(), sp);
+            }
+            Some(MatchOutcome::Accepted(matched))
+        } else {
+            None
+        }
+    }
+}
+
+fn contains_whole_phrase(words: &[&str], norm_phrase: &str, wc: usize) -> bool {
+    if words.len() < wc {
+        return false;
+    }
+    if wc == 1 {
+        return words.iter().any(|&w| w == norm_phrase);
+    }
+    for window in words.windows(wc) {
+        if window.join(" ") == norm_phrase {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn normalize_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = true;
+    for ch in input.chars() {
+        let lower = match ch {
+            'Ё' | 'ё' => 'е',
+            _ => ch,
+        };
+        if lower.is_alphanumeric() {
+            for lc in lower.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::BindLanguage;
+    use crate::models::select_onnx;
+
+    #[test]
+    fn matcher_handles_exact_fuzzy_yo_cooldown_and_multilingual() {
+        let mut settings = AppSettings::default();
+        settings.language = Language::Ru;
+        settings.fuzzy_threshold = 0.80;
+        settings.cooldown_ms = 400;
+
+        let binds = vec![
+            BindEntry {
+                id: "b1".into(),
+                trigger_type: TriggerType::Speech,
+                phrases: vec!["прыжок".into(), "прыгай".into()],
+                key: "space".into(),
+                enabled: true,
+                language: BindLanguage::Ru,
+                cooldown_ms: None,
+                hold_duration_ms: Some(1800),
+                sound_samples: Vec::new(),
+                sound_threshold: None,
+                threshold: None,
+                action_type: ActionType::Key,
+                launch_target: None,
+                macro_steps: None,
+                folder_id: Some(DEFAULT_FOLDER_ID.into()),
+                triggers_phase2: false,
+                phase_scope: PhaseScope::Both,
+                phase2_phrases: None,
+            },
+            BindEntry {
+                id: "b2".into(),
+                trigger_type: TriggerType::Speech,
+                phrases: vec!["вперед".into()],
+                key: "w".into(),
+                enabled: true,
+                language: BindLanguage::Ru,
+                cooldown_ms: None,
+                hold_duration_ms: None,
+                sound_samples: Vec::new(),
+                sound_threshold: None,
+                threshold: None,
+                action_type: ActionType::Key,
+                launch_target: None,
+                macro_steps: None,
+                folder_id: Some(DEFAULT_FOLDER_ID.into()),
+                triggers_phase2: false,
+                phase_scope: PhaseScope::Both,
+                phase2_phrases: None,
+            },
+            BindEntry {
+                id: "b3".into(),
+                trigger_type: TriggerType::Speech,
+                phrases: vec!["jump".into()],
+                key: "space".into(),
+                enabled: true,
+                language: BindLanguage::En,
+                cooldown_ms: None,
+                hold_duration_ms: None,
+                sound_samples: Vec::new(),
+                sound_threshold: None,
+                threshold: None,
+                action_type: ActionType::Key,
+                launch_target: None,
+                macro_steps: None,
+                folder_id: Some(DEFAULT_FOLDER_ID.into()),
+                triggers_phase2: false,
+                phase_scope: PhaseScope::Both,
+                phase2_phrases: None,
+            },
+            BindEntry {
+                id: "b-sound".into(),
+                trigger_type: TriggerType::Sound,
+                phrases: vec!["хлопок".into()],
+                key: "f".into(),
+                enabled: true,
+                language: BindLanguage::All,
+                cooldown_ms: None,
+                hold_duration_ms: None,
+                sound_samples: Vec::new(),
+                sound_threshold: Some(0.78),
+                threshold: None,
+                action_type: ActionType::Key,
+                launch_target: None,
+                macro_steps: None,
+                folder_id: Some(DEFAULT_FOLDER_ID.into()),
+                triggers_phase2: false,
+                phase_scope: PhaseScope::Both,
+                phase2_phrases: None,
+            },
+            BindEntry {
+                id: "b-launch".into(),
+                trigger_type: TriggerType::Speech,
+                phrases: vec!["запусти кс".into()],
+                key: String::new(),
+                enabled: true,
+                language: BindLanguage::Ru,
+                cooldown_ms: Some(400),
+                hold_duration_ms: None,
+                sound_samples: Vec::new(),
+                sound_threshold: None,
+                threshold: None,
+                action_type: ActionType::Launch,
+                launch_target: Some("steam://rungameid/730".into()),
+                macro_steps: None,
+                folder_id: Some(DEFAULT_FOLDER_ID.into()),
+                triggers_phase2: false,
+                phase_scope: PhaseScope::Both,
+                phase2_phrases: None,
+            },
+        ];
+
+        let mut matcher = BindMatcher::new(&binds);
+        let enabled_folders: HashSet<String> = [DEFAULT_FOLDER_ID.to_string()].into_iter().collect();
+        let no_phase2: HashSet<String> = HashSet::new();
+
+        // Sound trigger titles must never fire from speech transcripts
+        assert!(matcher
+            .match_text("хлопок", &settings, &enabled_folders, &no_phase2)
+            .is_none());
+
+        let m1 = matcher
+            .match_text("так прыжок", &settings, &enabled_folders, &no_phase2)
+            .expect("should match");
+        assert_eq!(m1.bind_id, "b1");
+        assert_eq!(m1.key, "space");
+        assert_eq!(m1.hold_duration_ms, Some(1800));
+        assert!(matcher
+            .match_text("прыжок", &settings, &enabled_folders, &no_phase2)
+            .is_none());
+
+        let m2 = matcher
+            .match_text("вперёд!", &settings, &enabled_folders, &no_phase2)
+            .expect("yo normalized match");
+        assert_eq!(m2.bind_id, "b2");
+        assert_eq!(m2.key, "w");
+
+        // Launch bind enforces built-in minimum 5000ms cooldown
+        let ml = matcher
+            .match_text("запусти кс", &settings, &enabled_folders, &no_phase2)
+            .expect("launch bind should match");
+        assert_eq!(ml.bind_id, "b-launch");
+        assert_eq!(ml.action_type, ActionType::Launch);
+        assert_eq!(ml.launch_target.as_deref(), Some("steam://rungameid/730"));
+        assert!(matcher
+            .match_text("запусти кс", &settings, &enabled_folders, &no_phase2)
+            .is_none());
+        let cd_until = *matcher.cooldowns.get("b-launch").unwrap();
+        assert!(cd_until.saturating_duration_since(Instant::now()) >= Duration::from_millis(4500));
+
+        // Language isolation in monolingual RU mode (GigaAM v2 / KWS)
+        assert!(matcher
+            .match_text("jump", &settings, &enabled_folders, &no_phase2)
+            .is_none());
+
+        // Multilingual engine (Whisper) matches EN binds even when toggle is RU
+        settings.local_engine = LocalEngineId::Whisper;
+        let m3 = matcher
+            .match_text("jump", &settings, &enabled_folders, &no_phase2)
+            .expect("whisper matches both languages");
+        assert_eq!(m3.bind_id, "b3");
+
+        // Global disable suppresses all binds
+        settings.all_binds_disabled = true;
+        assert!(matcher
+            .match_text("jump", &settings, &enabled_folders, &no_phase2)
+            .is_none());
+    }
+
+    #[test]
+    fn atomic_context_swaps_and_per_bind_threshold_and_duplicate_status() {
+        let mut settings = AppSettings::default();
+        settings.fuzzy_threshold = 0.70;
+        let binds = vec![BindEntry {
+            id: "short-bind".into(),
+            trigger_type: TriggerType::Speech,
+            phrases: vec!["бласт".into()],
+            key: "b".into(),
+            enabled: true,
+            language: BindLanguage::Ru,
+            cooldown_ms: Some(500),
+            hold_duration_ms: None,
+            sound_samples: Vec::new(),
+            sound_threshold: None,
+            threshold: Some(0.95), // strict individual threshold overrides global 0.70
+            action_type: ActionType::Key,
+            launch_target: None,
+            macro_steps: None,
+            folder_id: Some(DEFAULT_FOLDER_ID.into()),
+            triggers_phase2: false,
+            phase_scope: PhaseScope::Both,
+            phase2_phrases: None,
+        }];
+        let enabled: HashSet<String> = [DEFAULT_FOLDER_ID.to_string()].into_iter().collect();
+        let ctx_holder = AtomicContext::new(Arc::new(build_recognition_context(
+            false,
+            &enabled,
+            HashSet::new(),
+            &binds,
+            1,
+        )));
+        assert_eq!(ctx_holder.load().generation, 1);
+
+        let mut matcher = BindMatcher::new(&binds);
+        // "блас" is ~0.80 similarity: passes global 0.70, must be rejected by per-bind 0.95!
+        assert!(matcher
+            .match_text_with_status("блас", &settings, &enabled, &HashSet::new())
+            .is_none());
+        // Exact hit is ACCEPTED, immediate repeat is DUPLICATE.
+        assert!(matches!(
+            matcher.match_text_with_status("бласт", &settings, &enabled, &HashSet::new()),
+            Some(MatchOutcome::Accepted(_))
+        ));
+        assert!(matches!(
+            matcher.match_text_with_status("бласт", &settings, &enabled, &HashSet::new()),
+            Some(MatchOutcome::Duplicate(_))
+        ));
+
+        // Atomic swap increments generation without losing prior readers.
+        let old_snap = ctx_holder.load();
+        let mut p2 = HashSet::new();
+        p2.insert(DEFAULT_FOLDER_ID.to_string());
+        ctx_holder.store(Arc::new(build_recognition_context(false, &enabled, p2, &binds, 2)));
+        assert!(!old_snap.phase2_active.contains(DEFAULT_FOLDER_ID));
+        assert!(ctx_holder.load().phase2_active.contains(DEFAULT_FOLDER_ID));
+    }
+
+    #[test]
+    fn clean_offline_transcript_strips_tags() {
+        assert_eq!(
+            clean_offline_transcript("<|en|><|NEUTRAL|><|Speech|> hello  world "),
+            "hello world"
+        );
+        assert_eq!(clean_offline_transcript("  прыжок  "), "прыжок");
+    }
+
+    #[test]
+    fn token_vocabulary_segments_sentencepiece_bpe() {
+        let tokens: HashSet<String> = [
+            "\u{2581}RE",
+            "LOAD",
+            "\u{2581}JUMP",
+            "J",
+            "U",
+            "M",
+            "P",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        let vocab = TokenVocabulary {
+            tokens,
+            uses_sentencepiece_space: true,
+            prefer_uppercase: true,
+        };
+
+        assert_eq!(vocab.tokenize_phrase("reload").as_deref(), Some("\u{2581}RE LOAD"));
+        assert_eq!(vocab.tokenize_phrase("jump").as_deref(), Some("\u{2581}JUMP"));
+        assert!(vocab.tokenize_phrase("прыжок").is_none());
+    }
+
+    #[test]
+    fn kws_creates_cleanly_with_ru_model_if_present() {
+        let ru_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models").join("ru");
+        if !ru_dir.join("tokens.txt").is_file() {
+            return;
+        }
+        let files = ResolvedTransducerFiles {
+            encoder: ru_dir.join("encoder.int8.onnx"),
+            decoder: ru_dir.join("decoder.onnx"),
+            joiner: ru_dir.join("joiner.int8.onnx"),
+            tokens: ru_dir.join("tokens.txt"),
+        };
+        let vocab = TokenVocabulary::load(&files.tokens).expect("load ru tokens");
+        let test_binds = vec![
+            BindEntry {
+                id: "b-multi".into(),
+                trigger_type: TriggerType::Speech,
+                phrases: vec!["первый скилл".into(), "прыжок".into()],
+                key: "1".into(),
+                enabled: true,
+                language: BindLanguage::All,
+                cooldown_ms: None,
+                hold_duration_ms: None,
+                sound_samples: Vec::new(),
+                sound_threshold: None,
+                threshold: None,
+                action_type: ActionType::Key,
+                launch_target: None,
+                macro_steps: None,
+                folder_id: Some(DEFAULT_FOLDER_ID.into()),
+                triggers_phase2: false,
+                phase_scope: PhaseScope::Both,
+                phase2_phrases: None,
+            },
+            BindEntry {
+                id: "b-en-oov".into(),
+                trigger_type: TriggerType::Speech,
+                phrases: vec!["ultimate jump".into(), "123".into()],
+                key: "2".into(),
+                enabled: true,
+                language: BindLanguage::All,
+                cooldown_ms: None,
+                hold_duration_ms: None,
+                sound_samples: Vec::new(),
+                sound_threshold: None,
+                threshold: None,
+                action_type: ActionType::Key,
+                launch_target: None,
+                macro_steps: None,
+                folder_id: Some(DEFAULT_FOLDER_ID.into()),
+                triggers_phase2: false,
+                phase_scope: PhaseScope::Both,
+                phase2_phrases: None,
+            },
+        ];
+        let buf = build_kws_keywords_buf(&vocab, Language::Ru, &test_binds, 2.0);
+        assert!(
+            buf.contains("@первый_скилл"),
+            "Multi-word @ tag must use underscores instead of spaces: {buf}"
+        );
+        assert!(!buf.contains("@первый скилл"));
+        assert!(!buf.contains("ultimate") && !buf.contains("123"));
+
+        let spotter = LocalKwsEngine::create_spotter(&files, &buf, 2.0, true);
+        assert!(
+            spotter.is_ok(),
+            "KeywordSpotter must initialize cleanly with RU transducer multi-word & filtered binds: {:?}",
+            spotter.err()
+        );
+        assert_eq!(clean_kws_keyword("@первый_скилл"), "первый скилл");
+    }
+
+    #[test]
+    fn select_onnx_distinguishes_int8_and_fp32_with_left_128_priority() {
+        let files = vec![
+            PathBuf::from("encoder-epoch-99-avg-1-chunk-16-left-64.int8.onnx"),
+            PathBuf::from("encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx"),
+            PathBuf::from("encoder-epoch-99-avg-1-chunk-16-left-64.onnx"),
+            PathBuf::from("encoder-epoch-99-avg-1-chunk-16-left-128.onnx"),
+        ];
+
+        assert_eq!(
+            select_onnx(&files, "encoder", false).unwrap().file_name().unwrap(),
+            "encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx"
+        );
+        assert_eq!(
+            select_onnx(&files, "encoder", true).unwrap().file_name().unwrap(),
+            "encoder-epoch-99-avg-1-chunk-16-left-128.onnx"
+        );
+    }
+
+    #[test]
+    fn bind_matcher_allows_non_overlapping_repeated_words_and_blocks_overlaps() {
+        let settings = AppSettings::default();
+        let binds = vec![BindEntry {
+            id: "blast".into(),
+            trigger_type: TriggerType::Speech,
+            phrases: vec!["бласт".into(), "бластик".into()],
+            key: "b".into(),
+            enabled: true,
+            language: BindLanguage::Ru,
+            cooldown_ms: Some(500),
+            hold_duration_ms: None,
+            sound_samples: Vec::new(),
+            sound_threshold: None,
+            threshold: None,
+            action_type: ActionType::Key,
+            launch_target: None,
+            macro_steps: None,
+            folder_id: Some(DEFAULT_FOLDER_ID.into()),
+            triggers_phase2: false,
+            phase_scope: PhaseScope::Both,
+            phase2_phrases: None,
+        }];
+        let enabled: HashSet<String> = [DEFAULT_FOLDER_ID.to_string()].into_iter().collect();
+        let p2: HashSet<String> = HashSet::new();
+        let mut matcher = BindMatcher::new(&binds);
+
+        // First "бласт" at samples 0..4800 -> ACCEPTED
+        assert!(matches!(
+            matcher.match_text_with_span("бласт", &settings, &enabled, &p2, Some((0, 4800))),
+            Some(MatchOutcome::Accepted(_))
+        ));
+        // Overlapping repeat 3200..6400 -> DUPLICATE
+        assert!(matches!(
+            matcher.match_text_with_span("бласт", &settings, &enabled, &p2, Some((3200, 6400))),
+            Some(MatchOutcome::Duplicate(_))
+        ));
+        // Adjacent non-overlapping repeat 4800..9600 ("бласт бласт") -> ACCEPTED immediately!
+        assert!(matches!(
+            matcher.match_text_with_span("бласт", &settings, &enabled, &p2, Some((4800, 9600))),
+            Some(MatchOutcome::Accepted(_))
+        ));
+    }
+}
+
+/// Runs a selected WAV file through the active engine in 10 ms chunks WITHOUT pressing
+/// any keys, launching apps, or mutating live Phase 2 state (dry-run calibration mode).
+pub fn run_wav_dry_run(
+    app: &AppHandle,
+    app_data_dir: &Path,
+    model_roots: &[PathBuf],
+    wav_path: &Path,
+    settings: &AppSettings,
+    folders: &[BindFolder],
+    binds: &[BindEntry],
+    phase2_active: &HashSet<String>,
+) -> Result<WavDryRunSummary, String> {
+    let t_total = Instant::now();
+    let samples = crate::sound_trigger::load_wav_file_resampled_16k(wav_path)?;
+    let duration_ms = ((samples.len() as u64) * 1000) / (TARGET_SAMPLE_RATE as u64);
+    let file_name = wav_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| wav_path.display().to_string());
+
+    let enabled_folders = enabled_folder_ids(folders);
+    let mut accepted_count = 0usize;
+    let mut duplicate_count = 0usize;
+    let mut best_dtw_name: Option<String> = None;
+    let mut best_dtw_score = 0.0f32;
+    let mut dtw_templates_loaded = 0usize;
+    let base_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let emit_dry_event = |bind_id: String,
+                          trigger_kind: TriggerType,
+                          action_type: ActionType,
+                          launch_target: Option<String>,
+                          phrase: String,
+                          matched_text: String,
+                          key: String,
+                          score: f64,
+                          latency_ms: u64,
+                          utterance_ms: Option<u64>,
+                          engine: String,
+                          status: &'static str,
+                          offset_ms: u64| {
+        let _ = app.emit(
+            "key_triggered",
+            KeyTriggeredEvent {
+                bind_id,
+                trigger_kind,
+                action_type,
+                launch_target,
+                phrase,
+                matched_text,
+                key,
+                score,
+                latency_ms,
+                utterance_ms,
+                engine,
+                status,
+                timestamp_ms: base_ts + offset_ms,
+            },
+        );
+    };
+
+    let engine_label = if settings.recognition_priority == RecognitionPriority::SoundOnly {
+        let mut sound_engine = SoundTriggerEngine::new(app_data_dir, model_roots, binds);
+        dtw_templates_loaded = sound_engine.trigger_count();
+        let mut thresholds = HashMap::new();
+        for b in binds {
+            if b.trigger_type == TriggerType::Sound {
+                if let Some(t) = b.threshold.or(b.sound_threshold) {
+                    thresholds.insert(
+                        b.id.clone(),
+                        t.clamp(crate::sound_trigger::MIN_SOUND_THRESHOLD, 0.98),
+                    );
+                }
+            }
+        }
+        let mut denoiser = CausalDenoiser::new(TARGET_SAMPLE_RATE);
+        let mut denoised_buf = Vec::<f32>::with_capacity(FRAME_HOP_SAMPLES);
+
+        for (idx, chunk) in samples.chunks(FRAME_HOP_SAMPLES).enumerate() {
+            let offset_ms = ((idx as u64) * (FRAME_HOP_SAMPLES as u64) * 1000) / (TARGET_SAMPLE_RATE as u64);
+            let frame: &[f32] = if settings.noise_suppression_enabled {
+                denoiser.process_frame(chunk, &mut denoised_buf);
+                denoised_buf.as_slice()
+            } else {
+                chunk
+            };
+            let hits = sound_engine.process_streaming(
+                frame,
+                false,
+                &enabled_folders,
+                phase2_active,
+                &thresholds,
+                true,
+            );
+            for sm in hits {
+                if sm.status == "ACCEPTED" {
+                    accepted_count += 1;
+                } else {
+                    duplicate_count += 1;
+                }
+                let key_lbl = match sm.action_type {
+                    ActionType::Key => sm.key,
+                    ActionType::Macro => format_macro_label(sm.macro_steps.as_deref().unwrap_or(&[])),
+                    ActionType::Launch => format_launch_label(sm.launch_target.as_deref().unwrap_or("")),
+                };
+                emit_dry_event(
+                    sm.bind_id,
+                    TriggerType::Sound,
+                    sm.action_type,
+                    sm.launch_target,
+                    sm.name,
+                    sm.matched_label,
+                    key_lbl,
+                    sm.score,
+                    sm.latency_ms,
+                    Some(sm.utterance_ms),
+                    "WAV Test · Online DTW".to_string(),
+                    sm.status,
+                    offset_ms,
+                );
+            }
+        }
+        let (name, score) = sound_engine.take_window_best();
+        best_dtw_name = name;
+        best_dtw_score = score;
+        "Online DTW".to_string()
+    } else if settings.stt_mode == SttMode::Local {
+        let mut local_settings = settings.clone();
+        local_settings.all_binds_disabled = false;
+        let mut eng = build_local_engine(app_data_dir, model_roots, &local_settings, binds)?;
+        let label = eng.name().to_string();
+        let mut matcher = BindMatcher::new(binds);
+        let mut denoiser = CausalDenoiser::new(TARGET_SAMPLE_RATE);
+        let mut denoised_buf = Vec::<f32>::with_capacity(FRAME_HOP_SAMPLES);
+
+        let now = Instant::now();
+        for (idx, chunk) in samples.chunks(FRAME_HOP_SAMPLES).enumerate() {
+            let offset_ms = ((idx as u64) * (FRAME_HOP_SAMPLES as u64) * 1000) / (TARGET_SAMPLE_RATE as u64);
+            let frame: &[f32] = if local_settings.noise_suppression_enabled {
+                denoiser.process_frame(chunk, &mut denoised_buf);
+                denoised_buf.as_slice()
+            } else {
+                chunk
+            };
+            let rms = crate::audio::compute_rms(frame);
+            let above_gate = rms >= local_settings.noise_gate_rms;
+            if let Ok(transcripts) = eng.process_chunk(frame, above_gate, now) {
+                for tr in transcripts {
+                    if tr.text.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some(outcome) = matcher.match_text_with_span(
+                        &tr.text,
+                        &local_settings,
+                        &enabled_folders,
+                        phase2_active,
+                        tr.span,
+                    ) {
+                        let (matched, status) = match outcome {
+                            MatchOutcome::Accepted(m) => {
+                                accepted_count += 1;
+                                (m, "ACCEPTED")
+                            }
+                            MatchOutcome::Duplicate(m) => {
+                                duplicate_count += 1;
+                                (m, "DUPLICATE")
+                            }
+                        };
+                        let key_lbl = match matched.action_type {
+                            ActionType::Key => matched.key,
+                            ActionType::Macro => format_macro_label(matched.macro_steps.as_deref().unwrap_or(&[])),
+                            ActionType::Launch => format_launch_label(matched.launch_target.as_deref().unwrap_or("")),
+                        };
+                        emit_dry_event(
+                            matched.bind_id,
+                            TriggerType::Speech,
+                            matched.action_type,
+                            matched.launch_target,
+                            matched.phrase,
+                            tr.text,
+                            key_lbl,
+                            matched.score,
+                            tr.latency_ms,
+                            tr.utterance_ms,
+                            format!("WAV Test · {label}"),
+                            status,
+                            offset_ms,
+                        );
+                    }
+                }
+            }
+        }
+        // Flush trailing silence (~400 ms) so VAD-based engines (GigaAM/Parakeet/Whisper) finalize the last word.
+        let tail_silence = [0.0f32; FRAME_HOP_SAMPLES];
+        let base_offset = duration_ms;
+        for j in 0..45u64 {
+            if let Ok(transcripts) = eng.process_chunk(&tail_silence, false, now) {
+                for tr in transcripts {
+                    if tr.text.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some(outcome) = matcher.match_text_with_span(
+                        &tr.text,
+                        &local_settings,
+                        &enabled_folders,
+                        phase2_active,
+                        tr.span,
+                    ) {
+                        let (matched, status) = match outcome {
+                            MatchOutcome::Accepted(m) => {
+                                accepted_count += 1;
+                                (m, "ACCEPTED")
+                            }
+                            MatchOutcome::Duplicate(m) => {
+                                duplicate_count += 1;
+                                (m, "DUPLICATE")
+                            }
+                        };
+                        let key_lbl = match matched.action_type {
+                            ActionType::Key => matched.key,
+                            ActionType::Macro => format_macro_label(matched.macro_steps.as_deref().unwrap_or(&[])),
+                            ActionType::Launch => format_launch_label(matched.launch_target.as_deref().unwrap_or("")),
+                        };
+                        emit_dry_event(
+                            matched.bind_id,
+                            TriggerType::Speech,
+                            matched.action_type,
+                            matched.launch_target,
+                            matched.phrase,
+                            tr.text,
+                            key_lbl,
+                            matched.score,
+                            tr.latency_ms,
+                            tr.utterance_ms,
+                            format!("WAV Test · {label}"),
+                            status,
+                            base_offset + j * 10,
+                        );
+                    }
+                }
+            }
+        }
+        label
+    } else {
+        return Err(if settings.ui_language.as_deref() == Some("en") {
+            "WAV dry-run tester works with local engines (Instant DTW, Fast Words KWS, Accurate GigaAM/Whisper).".to_string()
+        } else {
+            "Тестер по WAV работает с локальными движками (Instant DTW, Fast Words KWS, Accurate GigaAM/Whisper).".to_string()
+        });
+    };
+
+    Ok(WavDryRunSummary {
+        file_name,
+        duration_ms,
+        accepted_count,
+        duplicate_count,
+        elapsed_ms: t_total.elapsed().as_millis() as u64,
+        engine_label,
+        best_dtw_name,
+        best_dtw_score,
+        dtw_templates_loaded,
+    })
+}
