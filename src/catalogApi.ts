@@ -13,6 +13,42 @@ const LS_TOKEN_KEY = "voicebind_catalog_token";
 const LS_USER_KEY = "voicebind_catalog_user";
 const LS_LIKED_KEY = "voicebind_catalog_liked";
 
+const BUILDS_CACHE_TTL_MS = 60_000;
+const buildsCache = new Map<string, { data: CatalogBuildSummary[]; ts: number }>();
+
+export function invalidateBuildsCache(): void {
+  buildsCache.clear();
+}
+
+function patchCachedBuildLikes(id: string, likes: number): void {
+  for (const entry of buildsCache.values()) {
+    entry.data = entry.data.map((item) => (item.id === id ? { ...item, likes } : item));
+  }
+}
+
+function normalizeUtcIso(raw: unknown): string | null {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    const ms = raw < 1e12 ? raw * 1000 : raw;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    const ms = num < 1e12 ? num * 1000 : num;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  // Treat strings without an explicit timezone suffix as UTC.
+  const hasTz = /[zZ]$|[+-]\d{2}:?\d{2}$/.test(trimmed);
+  const candidate = hasTz ? trimmed.replace(" ", "T") : `${trimmed.replace(" ", "T")}Z`;
+  const d = new Date(candidate);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
 export class CatalogAuthError extends Error {
   status: number;
   constructor(message: string, status: number) {
@@ -126,7 +162,7 @@ function normalizeBuildSummary(raw: Record<string, unknown>): CatalogBuildSummar
     bindsCount,
     downloads: Number(raw.downloads ?? raw.downloads_count ?? raw.download_count ?? 0) || 0,
     likes: Number(raw.likes ?? raw.likes_count ?? raw.like_count ?? 0) || 0,
-    createdAt: typeof raw.created_at === "string" ? raw.created_at : null,
+    createdAt: normalizeUtcIso(raw.created_at ?? raw.createdAt),
   };
 }
 
@@ -273,14 +309,29 @@ export async function authMe(token: string): Promise<CatalogUser> {
 
 export async function fetchBuilds(
   q: string,
-  sort: CatalogSort
+  sort: CatalogSort,
+  forceRefresh = false
 ): Promise<CatalogBuildSummary[]> {
-  const params = new URLSearchParams();
   const trimmed = q.trim();
+  const cacheKey = `${trimmed}|${sort}`;
+
+  if (forceRefresh) {
+    invalidateBuildsCache();
+  } else {
+    const cached = buildsCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < BUILDS_CACHE_TTL_MS) {
+      return cached.data.map((item) => ({ ...item }));
+    }
+  }
+
+  const params = new URLSearchParams();
   if (trimmed) params.set("q", trimmed);
   params.set("sort", sort);
 
-  const res = await fetch(`${CATALOG_API_URL}/api/builds?${params.toString()}`);
+  const res = await fetch(
+    `${CATALOG_API_URL}/api/builds?${params.toString()}`,
+    forceRefresh ? { cache: "no-store" } : undefined
+  );
   if (!res.ok) {
     throw new Error(await parseErrorMessage(res));
   }
@@ -292,9 +343,11 @@ export async function fetchBuilds(
       : Array.isArray((data as { items?: unknown[] })?.items)
         ? (data as { items: unknown[] }).items
         : [];
-  return list
+  const normalized = list
     .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
     .map(normalizeBuildSummary);
+  buildsCache.set(cacheKey, { data: normalized, ts: Date.now() });
+  return normalized.map((item) => ({ ...item }));
 }
 
 export async function fetchBuildById(id: string): Promise<CatalogBuildFull> {
@@ -332,13 +385,47 @@ export async function likeBuild(id: string): Promise<number | null> {
   if (!res.ok) {
     throw new Error(await parseErrorMessage(res));
   }
+  let likesCount: number | null = null;
   try {
     const data = (await res.json()) as Record<string, unknown>;
     const likes = data.likes ?? data.likes_count;
-    return typeof likes === "number" ? likes : null;
+    if (typeof likes === "number" && Number.isFinite(likes)) {
+      likesCount = Math.max(0, likes);
+    }
   } catch {
-    return null;
+    likesCount = null;
   }
+  if (likesCount !== null) {
+    patchCachedBuildLikes(id, likesCount);
+  } else {
+    invalidateBuildsCache();
+  }
+  return likesCount;
+}
+
+export async function unlikeBuild(id: string): Promise<number | null> {
+  const res = await fetch(`${CATALOG_API_URL}/api/builds/${encodeURIComponent(id)}/like`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res));
+  }
+  let likesCount: number | null = null;
+  try {
+    const data = (await res.json()) as Record<string, unknown>;
+    const likes = data.likes ?? data.likes_count;
+    if (typeof likes === "number" && Number.isFinite(likes)) {
+      likesCount = Math.max(0, likes);
+    }
+  } catch {
+    likesCount = null;
+  }
+  if (likesCount !== null) {
+    patchCachedBuildLikes(id, likesCount);
+  } else {
+    invalidateBuildsCache();
+  }
+  return likesCount;
 }
 
 export async function deleteBuild(id: string, token: string): Promise<void> {
@@ -352,6 +439,7 @@ export async function deleteBuild(id: string, token: string): Promise<void> {
   if (!res.ok) {
     throw new Error(await parseErrorMessage(res));
   }
+  invalidateBuildsCache();
 }
 
 interface SafeFolderBundleStats {
@@ -432,5 +520,6 @@ export async function publishBuild(
   const buildObj = (
     data.build && typeof data.build === "object" ? data.build : data
   ) as Record<string, unknown>;
+  invalidateBuildsCache();
   return normalizeBuildSummary(buildObj);
 }

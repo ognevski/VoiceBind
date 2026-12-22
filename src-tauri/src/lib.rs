@@ -174,6 +174,25 @@ fn set_all_binds_disabled(state: State<AppState>, disabled: bool) -> Result<AppC
 }
 
 #[tauri::command]
+fn disable_all_folders(state: State<AppState>) -> Result<AppConfig, String> {
+    let mut cfg = state.config.lock().unwrap();
+    crate::config::disable_all_folders_in_config(&mut cfg);
+    save_config(&state.app_data_dir, &cfg)?;
+    state
+        .stt
+        .swap_context(cfg.settings.all_binds_disabled, &cfg.folders, &cfg.binds);
+    state
+        .stt
+        .update_config(cfg.settings.clone(), cfg.folders.clone(), cfg.binds.clone());
+    Ok(cfg.clone())
+}
+
+#[tauri::command]
+fn toggle_phase2(state: State<AppState>, folder_id: String) {
+    state.stt.toggle_phase2(folder_id);
+}
+
+#[tauri::command]
 fn upsert_folder(state: State<AppState>, folder: BindFolder) -> Result<AppConfig, String> {
     let mut cfg = state.config.lock().unwrap();
     if let Some(existing) = cfg.folders.iter_mut().find(|f| f.id == folder.id) {
@@ -1422,6 +1441,8 @@ pub fn run() {
             toggle_listening,
             save_settings,
             set_all_binds_disabled,
+            disable_all_folders,
+            toggle_phase2,
             upsert_folder,
             toggle_folder,
             delete_folder,

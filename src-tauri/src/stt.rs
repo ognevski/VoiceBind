@@ -84,11 +84,29 @@ impl<T> AtomicContext<T> {
 /// Immutable recognition snapshot swapped atomically whenever folders, Phase 2,
 /// `all_binds_disabled`, or per-bind thresholds change — without stopping audio capture
 /// or clearing the streaming ring buffer.
+/// Returns whether a bind with `scope` in `folder_id` is allowed to trigger given
+/// the currently active Phase 2 folders and folders opting to keep base binds active.
+#[inline]
+pub fn is_bind_in_phase_scope(
+    scope: PhaseScope,
+    folder_id: &str,
+    phase2_active: &HashSet<String>,
+    keep_base_folders: &HashSet<String>,
+) -> bool {
+    let in_p2 = phase2_active.contains(folder_id);
+    match scope {
+        PhaseScope::Both => true,
+        PhaseScope::Phase1 => !in_p2 || keep_base_folders.contains(folder_id),
+        PhaseScope::Phase2 => in_p2,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RecognitionContext {
     pub all_binds_disabled: bool,
     pub enabled_folders: HashSet<String>,
     pub phase2_active: HashSet<String>,
+    pub keep_base_folders: HashSet<String>,
     pub sound_thresholds: HashMap<String, f32>,
     pub generation: u64,
 }
@@ -96,6 +114,7 @@ pub struct RecognitionContext {
 fn build_recognition_context(
     all_binds_disabled: bool,
     enabled_folders: &HashSet<String>,
+    keep_base_folders: &HashSet<String>,
     phase2_active: HashSet<String>,
     binds: &[BindEntry],
     generation: u64,
@@ -115,6 +134,7 @@ fn build_recognition_context(
         all_binds_disabled,
         enabled_folders: enabled_folders.clone(),
         phase2_active,
+        keep_base_folders: keep_base_folders.clone(),
         sound_thresholds,
         generation,
     }
@@ -279,6 +299,9 @@ pub enum PipelineCommand {
     SetSampleRecorder(Option<Sender<AudioChunk>>),
     ResetPhase2 {
         folder_id: Option<String>,
+    },
+    TogglePhase2 {
+        folder_id: String,
     },
     EmitPhase2States,
     EmitStatus,
@@ -449,6 +472,14 @@ fn enabled_folder_ids(folders: &[BindFolder]) -> HashSet<String> {
         .collect()
 }
 
+fn keep_base_folder_ids(folders: &[BindFolder]) -> HashSet<String> {
+    folders
+        .iter()
+        .filter(|f| f.keep_base_binds_active)
+        .map(|f| f.id.clone())
+        .collect()
+}
+
 #[derive(Clone)]
 pub struct SttController {
     cmd_tx: Sender<PipelineCommand>,
@@ -477,9 +508,11 @@ impl SttController {
         let listening = Arc::new(AtomicBool::new(false));
         let listening_clone = Arc::clone(&listening);
         let initial_enabled = enabled_folder_ids(&initial_folders);
+        let initial_keep_base = keep_base_folder_ids(&initial_folders);
         let context = Arc::new(AtomicContext::new(Arc::new(build_recognition_context(
             initial_settings.all_binds_disabled,
             &initial_enabled,
+            &initial_keep_base,
             HashSet::new(),
             &initial_binds,
             1,
@@ -532,10 +565,12 @@ impl SttController {
     ) {
         let cur = self.context.load();
         let enabled = enabled_folder_ids(folders);
+        let keep_base = keep_base_folder_ids(folders);
         let gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
         let next = build_recognition_context(
             all_binds_disabled,
             &enabled,
+            &keep_base,
             cur.phase2_active.clone(),
             binds,
             gen,
@@ -585,6 +620,10 @@ impl SttController {
 
     pub fn reset_phase2(&self, folder_id: Option<String>) {
         let _ = self.cmd_tx.send(PipelineCommand::ResetPhase2 { folder_id });
+    }
+
+    pub fn toggle_phase2(&self, folder_id: String) {
+        let _ = self.cmd_tx.send(PipelineCommand::TogglePhase2 { folder_id });
     }
 
     pub fn emit_phase2_states(&self) {
@@ -642,6 +681,7 @@ fn run_pipeline_loop(
     let mut denoised_buf = Vec::<f32>::with_capacity(FRAME_HOP_SAMPLES);
     let mut phase2 = Phase2Tracker::new();
     let mut enabled_folders = enabled_folder_ids(&folders);
+    let mut keep_base_folders = keep_base_folder_ids(&folders);
     let mut sound_claimed_until: Option<Instant> = None;
     let mut speech_sound_suppress_until: Option<Instant> = None;
     let mut last_any_trigger_time: Option<Instant> = None;
@@ -656,9 +696,20 @@ fn run_pipeline_loop(
     let mut prev_triggers_allowed = false;
     let mut ptt_flush_drain_until: Option<Instant> = None;
 
-    let store_context = |all_disabled: bool, en_folders: &HashSet<String>, p2: &Phase2Tracker, bs: &[BindEntry]| {
+    let store_context = |all_disabled: bool,
+                         en_folders: &HashSet<String>,
+                         kb_folders: &HashSet<String>,
+                         p2: &Phase2Tracker,
+                         bs: &[BindEntry]| {
         let gen = next_gen.fetch_add(1, Ordering::Relaxed);
-        let next = build_recognition_context(all_disabled, en_folders, p2.active_set(), bs, gen);
+        let next = build_recognition_context(
+            all_disabled,
+            en_folders,
+            kb_folders,
+            p2.active_set(),
+            bs,
+            gen,
+        );
         context.store(Arc::new(next));
     };
 
@@ -728,7 +779,28 @@ fn run_pipeline_loop(
                 }
                 PipelineCommand::ResetPhase2 { folder_id } => {
                     phase2.reset(&app, &folders, folder_id.as_deref());
-                    store_context(settings.all_binds_disabled, &enabled_folders, &phase2, &binds);
+                    store_context(
+                        settings.all_binds_disabled,
+                        &enabled_folders,
+                        &keep_base_folders,
+                        &phase2,
+                        &binds,
+                    );
+                }
+                PipelineCommand::TogglePhase2 { folder_id } => {
+                    if phase2.active.contains_key(&folder_id) {
+                        phase2.reset(&app, &folders, Some(&folder_id));
+                    } else if let Some(folder) = folders.iter().find(|f| f.id == folder_id) {
+                        let ev = phase2.trigger_event(folder);
+                        let _ = app.emit("phase2_state", ev);
+                    }
+                    store_context(
+                        settings.all_binds_disabled,
+                        &enabled_folders,
+                        &keep_base_folders,
+                        &phase2,
+                        &binds,
+                    );
                 }
                 PipelineCommand::SetSampleRecorder(rec) => {
                     sample_recorder = rec;
@@ -834,7 +906,13 @@ fn run_pipeline_loop(
                 PipelineCommand::ReloadSoundEngine { binds: new_binds } => {
                     binds = new_binds;
                     sound_engine.reload(&app_data_dir, &model_roots, &binds);
-                    store_context(settings.all_binds_disabled, &enabled_folders, &phase2, &binds);
+                    store_context(
+                        settings.all_binds_disabled,
+                        &enabled_folders,
+                        &keep_base_folders,
+                        &phase2,
+                        &binds,
+                    );
                 }
                 PipelineCommand::ReloadEngine {
                     settings: new_settings,
@@ -847,11 +925,18 @@ fn run_pipeline_loop(
                     settings = new_settings;
                     folders = new_folders;
                     enabled_folders = enabled_folder_ids(&folders);
+                    keep_base_folders = keep_base_folder_ids(&folders);
                     phase2.prune_missing(&folders);
                     binds = new_binds;
                     matcher.update_binds(&binds);
                     sound_engine.reload(&app_data_dir, &model_roots, &binds);
-                    store_context(settings.all_binds_disabled, &enabled_folders, &phase2, &binds);
+                    store_context(
+                        settings.all_binds_disabled,
+                        &enabled_folders,
+                        &keep_base_folders,
+                        &phase2,
+                        &binds,
+                    );
                     if just_disabled_all {
                         key_executor.cancel_all();
                     }
@@ -941,13 +1026,20 @@ fn run_pipeline_loop(
                     settings = new_settings;
                     folders = new_folders;
                     enabled_folders = enabled_folder_ids(&folders);
+                    keep_base_folders = keep_base_folder_ids(&folders);
                     phase2.prune_missing(&folders);
                     binds = new_binds;
                     let speech_enabled = settings.recognition_priority.speech_enabled();
                     let sound_enabled = settings.recognition_priority.sound_enabled();
                     matcher.update_binds(&binds);
                     sound_engine.reload(&app_data_dir, &model_roots, &binds);
-                    store_context(settings.all_binds_disabled, &enabled_folders, &phase2, &binds);
+                    store_context(
+                        settings.all_binds_disabled,
+                        &enabled_folders,
+                        &keep_base_folders,
+                        &phase2,
+                        &binds,
+                    );
                     if just_disabled_all {
                         key_executor.cancel_all();
                     }
@@ -1106,6 +1198,7 @@ fn run_pipeline_loop(
                                     store_context(
                                         settings.all_binds_disabled,
                                         &enabled_folders,
+                                        &keep_base_folders,
                                         &phase2,
                                         &binds,
                                     );
@@ -1230,6 +1323,7 @@ fn run_pipeline_loop(
                             ctx.all_binds_disabled,
                             &ctx.enabled_folders,
                             &ctx.phase2_active,
+                            &ctx.keep_base_folders,
                             &ctx.sound_thresholds,
                             triggers_allowed,
                             true,
@@ -1327,6 +1421,7 @@ fn run_pipeline_loop(
                             ctx.all_binds_disabled,
                             &ctx.enabled_folders,
                             &ctx.phase2_active,
+                            &ctx.keep_base_folders,
                             &ctx.sound_thresholds,
                             allow_emit,
                             allow_long_emit,
@@ -1354,7 +1449,13 @@ fn run_pipeline_loop(
 
                     // Atomically swap RecognitionContext on Phase 2 transitions without clearing audio buffers.
                     if phase2_changed {
-                        store_context(settings.all_binds_disabled, &enabled_folders, &phase2, &binds);
+                        store_context(
+                            settings.all_binds_disabled,
+                            &enabled_folders,
+                            &keep_base_folders,
+                            &phase2,
+                            &binds,
+                        );
                     }
 
                     diag_frame_sum_us += frame_t0.elapsed().as_micros() as u64;
@@ -1397,7 +1498,13 @@ fn run_pipeline_loop(
         if last_tick_at.elapsed() >= IDLE_POLL_TIMEOUT {
             last_tick_at = Instant::now();
             if phase2.expire_due(&app, &folders) {
-                store_context(settings.all_binds_disabled, &enabled_folders, &phase2, &binds);
+                store_context(
+                    settings.all_binds_disabled,
+                    &enabled_folders,
+                    &keep_base_folders,
+                    &phase2,
+                    &binds,
+                );
             }
             let cloud_flush_active = ptt_flush_drain_until
                 .map_or(false, |dl| Instant::now() < dl);
@@ -1436,6 +1543,7 @@ fn run_pipeline_loop(
                                     store_context(
                                         settings.all_binds_disabled,
                                         &enabled_folders,
+                                        &keep_base_folders,
                                         &phase2,
                                         &binds,
                                     );
@@ -1621,6 +1729,7 @@ fn handle_transcripts(
                 settings,
                 &ctx.enabled_folders,
                 &ctx.phase2_active,
+                &ctx.keep_base_folders,
                 tr.span,
             );
             if !outcomes.is_empty() {
@@ -3428,11 +3537,13 @@ impl BindMatcher {
         phase2_active: &HashSet<String>,
         span: Option<(u64, u64)>,
     ) -> Vec<MatchOutcome> {
+        let empty_keep = HashSet::new();
         self.match_all_text_with_span_and_end(
             raw_text,
             settings,
             enabled_folders,
             phase2_active,
+            &empty_keep,
             span,
         )
         .0
@@ -3446,6 +3557,7 @@ impl BindMatcher {
         settings: &AppSettings,
         enabled_folders: &HashSet<String>,
         phase2_active: &HashSet<String>,
+        keep_base_folders: &HashSet<String>,
         span: Option<(u64, u64)>,
     ) -> (Vec<MatchOutcome>, usize) {
         if settings.all_binds_disabled {
@@ -3479,12 +3591,12 @@ impl BindMatcher {
                 continue;
             }
             let in_p2 = phase2_active.contains(&bind.folder_id);
-            let scope_ok = match bind.phase_scope {
-                PhaseScope::Both => true,
-                PhaseScope::Phase1 => !in_p2,
-                PhaseScope::Phase2 => in_p2,
-            };
-            if !scope_ok {
+            if !is_bind_in_phase_scope(
+                bind.phase_scope,
+                &bind.folder_id,
+                phase2_active,
+                keep_base_folders,
+            ) {
                 continue;
             }
             if !multilingual_active && !bind.language.matches(settings.language) {
@@ -3876,6 +3988,7 @@ mod tests {
         let ctx_holder = AtomicContext::new(Arc::new(build_recognition_context(
             false,
             &enabled,
+            &HashSet::new(),
             HashSet::new(),
             &binds,
             1,
@@ -3901,7 +4014,14 @@ mod tests {
         let old_snap = ctx_holder.load();
         let mut p2 = HashSet::new();
         p2.insert(DEFAULT_FOLDER_ID.to_string());
-        ctx_holder.store(Arc::new(build_recognition_context(false, &enabled, p2, &binds, 2)));
+        ctx_holder.store(Arc::new(build_recognition_context(
+            false,
+            &enabled,
+            &HashSet::new(),
+            p2,
+            &binds,
+            2,
+        )));
         assert!(!old_snap.phase2_active.contains(DEFAULT_FOLDER_ID));
         assert!(ctx_holder.load().phase2_active.contains(DEFAULT_FOLDER_ID));
     }
@@ -4259,7 +4379,14 @@ mod tests {
         let mut consumed = 0usize;
         let tr1 = tone_tr(&unconsumed_suffix_from("прыжок", consumed).0);
         assert!(!should_apply_global_speech_guard(&tr1));
-        let (o1, end1) = matcher.match_all_text_with_span_and_end(&tr1.text, &settings, &enabled, &p2, None);
+        let (o1, end1) = matcher.match_all_text_with_span_and_end(
+            &tr1.text,
+            &settings,
+            &enabled,
+            &p2,
+            &HashSet::new(),
+            None,
+        );
         assert!(matches!(o1.as_slice(), [MatchOutcome::Accepted(m)] if m.bind_id == "jump"));
         consumed += end1;
 
@@ -4269,13 +4396,117 @@ mod tests {
         consumed = c2;
         let tr2 = tone_tr(&s2);
         assert!(!should_apply_global_speech_guard(&tr2));
-        let (o2, end2) = matcher.match_all_text_with_span_and_end(&tr2.text, &settings, &enabled, &p2, None);
+        let (o2, end2) = matcher.match_all_text_with_span_and_end(
+            &tr2.text,
+            &settings,
+            &enabled,
+            &p2,
+            &HashSet::new(),
+            None,
+        );
         assert!(matches!(o2.as_slice(), [MatchOutcome::Accepted(m)] if m.bind_id == "reload"));
         consumed += end2;
 
         // 3. Repeated partial update "прыжок перезарядка" produces empty suffix (no duplicate fire).
         let (s3, _) = unconsumed_suffix_from("прыжок перезарядка", consumed);
         assert!(s3.is_empty());
+    }
+
+    #[test]
+    fn awakening_phase_scope_respects_keep_base_binds_active() {
+        let mut settings = AppSettings::default();
+        settings.language = Language::Ru;
+        settings.all_binds_disabled = false;
+        settings.cooldown_ms = 0;
+
+        let make_bind = |id: &str, phrase: &str, key: &str, scope: PhaseScope| BindEntry {
+            id: id.to_string(),
+            trigger_type: TriggerType::Speech,
+            phrases: vec![phrase.to_string()],
+            key: key.to_string(),
+            enabled: true,
+            language: BindLanguage::Ru,
+            cooldown_ms: None,
+            hold_duration_ms: None,
+            sound_samples: Vec::new(),
+            sound_threshold: None,
+            threshold: None,
+            action_type: ActionType::Key,
+            launch_target: None,
+            macro_steps: None,
+            folder_id: Some("invoker".to_string()),
+            triggers_phase2: false,
+            phase_scope: scope,
+            phase2_phrases: None,
+        };
+
+        let binds = vec![
+            make_bind("base", "торнадо", "q", PhaseScope::Phase1),
+            make_bind("awakened", "метеор", "e", PhaseScope::Phase2),
+            make_bind("always", "бкб", "b", PhaseScope::Both),
+        ];
+        let mut matcher = BindMatcher::new(&binds);
+        let enabled: HashSet<String> = ["invoker".to_string()].into_iter().collect();
+        let no_p2: HashSet<String> = HashSet::new();
+        let p2: HashSet<String> = ["invoker".to_string()].into_iter().collect();
+        let no_keep: HashSet<String> = HashSet::new();
+        let keep: HashSet<String> = ["invoker".to_string()].into_iter().collect();
+
+        // Phase 1 active: base + always fire; awakened does not.
+        let (hits, _) = matcher.match_all_text_with_span_and_end(
+            "торнадо метеор бкб",
+            &settings,
+            &enabled,
+            &no_p2,
+            &no_keep,
+            None,
+        );
+        let ids: Vec<String> = hits
+            .into_iter()
+            .filter_map(|o| match o {
+                MatchOutcome::Accepted(m) => Some(m.bind_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec!["base", "always"]);
+
+        // Phase 2 active with keep_base_binds_active = false: base is hidden, awakened + always fire.
+        matcher.clear_spans();
+        let (hits_hide, _) = matcher.match_all_text_with_span_and_end(
+            "торнадо метеор бкб",
+            &settings,
+            &enabled,
+            &p2,
+            &no_keep,
+            None,
+        );
+        let ids_hide: Vec<String> = hits_hide
+            .into_iter()
+            .filter_map(|o| match o {
+                MatchOutcome::Accepted(m) => Some(m.bind_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids_hide, vec!["awakened", "always"]);
+
+        // Phase 2 active with keep_base_binds_active = true: base + awakened + always all fire.
+        matcher.clear_spans();
+        let (hits_keep, _) = matcher.match_all_text_with_span_and_end(
+            "торнадо метеор бкб",
+            &settings,
+            &enabled,
+            &p2,
+            &keep,
+            None,
+        );
+        let ids_keep: Vec<String> = hits_keep
+            .into_iter()
+            .filter_map(|o| match o {
+                MatchOutcome::Accepted(m) => Some(m.bind_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids_keep, vec!["base", "awakened", "always"]);
     }
 }
 
@@ -4300,6 +4531,7 @@ pub fn run_wav_dry_run(
         .unwrap_or_else(|| wav_path.display().to_string());
 
     let enabled_folders = enabled_folder_ids(folders);
+    let keep_base_folders = keep_base_folder_ids(folders);
     let mut accepted_count = 0usize;
     let mut duplicate_count = 0usize;
     let mut best_dtw_name: Option<String> = None;
@@ -4373,6 +4605,7 @@ pub fn run_wav_dry_run(
                 false,
                 &enabled_folders,
                 phase2_active,
+                &keep_base_folders,
                 &thresholds,
                 true,
                 true,
@@ -4439,6 +4672,7 @@ pub fn run_wav_dry_run(
                         &local_settings,
                         &enabled_folders,
                         phase2_active,
+                        &keep_base_folders,
                         tr.span,
                     );
                     if max_end_word > 0 {
@@ -4493,6 +4727,7 @@ pub fn run_wav_dry_run(
                         &local_settings,
                         &enabled_folders,
                         phase2_active,
+                        &keep_base_folders,
                         tr.span,
                     );
                     if max_end_word > 0 {

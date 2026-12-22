@@ -27,6 +27,7 @@ import {
   loadLikedIds,
   saveLikedIds,
   trackBuildDownload,
+  unlikeBuild,
 } from "../catalogApi";
 import { FolderAvatar } from "./FolderAvatar";
 import type { Translations } from "../i18n";
@@ -36,10 +37,12 @@ import type {
   CatalogImportPreview,
   CatalogSort,
   CatalogUser,
+  UiLanguage,
 } from "../types";
 
 interface CatalogTabProps {
   t: Translations;
+  uiLanguage: UiLanguage;
   token: string | null;
   user: CatalogUser | null;
   refreshKey: number;
@@ -50,8 +53,62 @@ interface CatalogTabProps {
   onInstalledFolder: (updatedConfig: AppConfig, buildName: string) => void;
 }
 
+function formatBuildDate(
+  iso: string | null | undefined,
+  uiLanguage: UiLanguage,
+  t: Translations
+): { label: string; fullTitle: string } | null {
+  if (!iso) return null;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return null;
+
+  const locale = uiLanguage === "en" ? "en-US" : "ru-RU";
+  const timeFmt = new Intl.DateTimeFormat(locale, {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+  const timeStr = timeFmt.format(date);
+
+  const fullTitle = new Intl.DateTimeFormat(locale, {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).format(date);
+
+  const now = new Date();
+  const isSameLocalDay = (a: Date, b: Date) =>
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate();
+
+  if (isSameLocalDay(date, now)) {
+    return { label: t.catalog.dateToday(timeStr), fullTitle };
+  }
+
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (isSameLocalDay(date, yesterday)) {
+    return { label: t.catalog.dateYesterday(timeStr), fullTitle };
+  }
+
+  const sameYear = date.getFullYear() === now.getFullYear();
+  const dateStr = new Intl.DateTimeFormat(locale, {
+    day: "numeric",
+    month: "short",
+    ...(sameYear ? {} : { year: "numeric" }),
+  }).format(date);
+
+  return { label: `${dateStr}, ${timeStr}`, fullTitle };
+}
+
 export const CatalogTab: React.FC<CatalogTabProps> = ({
   t,
+  uiLanguage,
   token,
   user,
   refreshKey,
@@ -74,7 +131,7 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
   } | null>(null);
   const [installedId, setInstalledId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
-  const [likingId, setLikingId] = useState<string | null>(null);
+  const [likingIds, setLikingIds] = useState<Set<string>>(() => new Set());
   const [likedIds, setLikedIds] = useState<Set<string>>(() => loadLikedIds());
   const [notice, setNotice] = useState<{ kind: "ok" | "err"; text: string } | null>(null);
 
@@ -83,33 +140,40 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
   }, [onVerifySession]);
 
   useEffect(() => {
-    const id = window.setTimeout(() => setDebouncedQuery(query), 280);
+    if (query.trim() === debouncedQuery.trim()) return;
+    const id = window.setTimeout(() => setDebouncedQuery(query.trim()), 400);
     return () => window.clearTimeout(id);
-  }, [query]);
+  }, [query, debouncedQuery]);
 
   const loadSeqRef = React.useRef(0);
-  const loadBuilds = useCallback(async () => {
-    const seq = ++loadSeqRef.current;
-    setLoading(true);
-    try {
-      const list = await fetchBuilds(debouncedQuery, sort);
-      if (loadSeqRef.current !== seq) return;
-      setBuilds(list);
-    } catch (err) {
-      if (loadSeqRef.current !== seq) return;
-      setNotice({
-        kind: "err",
-        text: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      if (loadSeqRef.current === seq) {
-        setLoading(false);
+  const prevRefreshKeyRef = React.useRef(refreshKey);
+  const loadBuilds = useCallback(
+    async (forceRefresh = false) => {
+      const seq = ++loadSeqRef.current;
+      setLoading(true);
+      try {
+        const list = await fetchBuilds(debouncedQuery, sort, forceRefresh);
+        if (loadSeqRef.current !== seq) return;
+        setBuilds(list);
+      } catch (err) {
+        if (loadSeqRef.current !== seq) return;
+        setNotice({
+          kind: "err",
+          text: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        if (loadSeqRef.current === seq) {
+          setLoading(false);
+        }
       }
-    }
-  }, [debouncedQuery, sort]);
+    },
+    [debouncedQuery, sort]
+  );
 
   useEffect(() => {
-    void loadBuilds();
+    const force = refreshKey !== prevRefreshKeyRef.current;
+    prevRefreshKeyRef.current = refreshKey;
+    void loadBuilds(force);
   }, [loadBuilds, refreshKey]);
 
   const handleInstall = async (build: CatalogBuildSummary) => {
@@ -169,30 +233,70 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
   };
 
   const handleLike = async (build: CatalogBuildSummary) => {
-    if (likedIds.has(build.id) || likingId === build.id) return;
-    setLikingId(build.id);
+    if (likingIds.has(build.id)) return;
+    const wasLiked = likedIds.has(build.id);
+    const prevLikes = build.likes;
+
+    setLikingIds((prev) => {
+      const next = new Set(prev);
+      next.add(build.id);
+      return next;
+    });
+
+    // Optimistic UI toggle
+    setLikedIds((prev) => {
+      const next = new Set(prev);
+      if (wasLiked) next.delete(build.id);
+      else next.add(build.id);
+      saveLikedIds(next);
+      return next;
+    });
+    setBuilds((prev) =>
+      prev.map((item) =>
+        item.id === build.id
+          ? {
+              ...item,
+              likes: wasLiked ? Math.max(0, item.likes - 1) : item.likes + 1,
+            }
+          : item
+      )
+    );
+
     try {
-      const newCount = await likeBuild(build.id);
+      const serverLikes = wasLiked
+        ? await unlikeBuild(build.id)
+        : await likeBuild(build.id);
+      if (serverLikes !== null) {
+        setBuilds((prev) =>
+          prev.map((item) =>
+            item.id === build.id ? { ...item, likes: serverLikes } : item
+          )
+        );
+      }
+    } catch (err) {
+      // Roll back optimistic state on failure
       setLikedIds((prev) => {
-        const nextLiked = new Set(prev);
-        nextLiked.add(build.id);
-        saveLikedIds(nextLiked);
-        return nextLiked;
+        const reverted = new Set(prev);
+        if (wasLiked) reverted.add(build.id);
+        else reverted.delete(build.id);
+        saveLikedIds(reverted);
+        return reverted;
       });
       setBuilds((prev) =>
         prev.map((item) =>
-          item.id === build.id
-            ? { ...item, likes: newCount !== null ? newCount : item.likes + 1 }
-            : item
+          item.id === build.id ? { ...item, likes: prevLikes } : item
         )
       );
-    } catch (err) {
       setNotice({
         kind: "err",
         text: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      setLikingId(null);
+      setLikingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(build.id);
+        return next;
+      });
     }
   };
 
@@ -258,7 +362,7 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
 
           <button
             type="button"
-            onClick={() => void loadBuilds()}
+            onClick={() => void loadBuilds(true)}
             title={t.catalog.refreshTooltip}
             disabled={loading}
             className="rounded-2xl bg-white/[0.07] hover:bg-white/[0.14] border border-white/15 p-2.5 text-white/75 hover:text-white disabled:opacity-50 cursor-pointer"
@@ -352,10 +456,12 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
             {builds.map((build) => {
               const isLiked = likedIds.has(build.id);
+              const isLiking = likingIds.has(build.id);
               const isOwner = Boolean(user && user.id && user.id === build.userId);
               const isInstalling = installingId === build.id;
               const isInstalled = installedId === build.id;
               const isDeleting = deletingId === build.id;
+              const formattedDate = formatBuildDate(build.createdAt, uiLanguage, t);
 
               return (
                 <div
@@ -375,9 +481,17 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
                             {build.game}
                           </span>
                         </div>
-                        <p className="mt-0.5 truncate text-[11px] text-white/50">
-                          {t.catalog.byAuthor(build.authorName)}
-                        </p>
+                        <div className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-white/50">
+                          <p className="truncate">{t.catalog.byAuthor(build.authorName)}</p>
+                          {formattedDate && (
+                            <span
+                              className="shrink-0 whitespace-nowrap text-[10px] text-white/40"
+                              title={formattedDate.fullTitle}
+                            >
+                              {formattedDate.label}
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
 
@@ -434,12 +548,12 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
 
                     <button
                       type="button"
-                      disabled={isLiked || likingId === build.id}
+                      disabled={isLiking}
                       onClick={() => void handleLike(build)}
                       title={isLiked ? t.catalog.likedTooltip : t.catalog.likeTooltip}
-                      className={`rounded-xl border p-2 cursor-pointer disabled:cursor-default ${
+                      className={`rounded-xl border p-2 cursor-pointer disabled:opacity-55 ${
                         isLiked
-                          ? "bg-[#FF375F]/20 border-[#FF375F]/50 text-[#FF6482]"
+                          ? "bg-[#FF375F]/20 border-[#FF375F]/50 text-[#FF6482] hover:bg-[#FF375F]/28"
                           : "bg-white/[0.07] hover:bg-[#FF375F]/18 border-white/15 hover:border-[#FF375F]/40 text-white/70 hover:text-[#FF6482]"
                       }`}
                     >

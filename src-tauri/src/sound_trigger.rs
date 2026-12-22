@@ -1447,6 +1447,7 @@ impl SoundTriggerEngine {
         all_binds_disabled: bool,
         enabled_folders: &HashSet<String>,
         phase2_active: &HashSet<String>,
+        keep_base_folders: &HashSet<String>,
         threshold_overrides: &HashMap<String, f32>,
         allow_emit: bool,
         allow_long_emit: bool,
@@ -1519,11 +1520,12 @@ impl SoundTriggerEngine {
                 let in_scope = !all_binds_disabled
                     && mode_allows_gate
                     && enabled_folders.contains(&trig.folder_id)
-                    && match trig.phase_scope {
-                        PhaseScope::Both => true,
-                        PhaseScope::Phase1 => !phase2_active.contains(&trig.folder_id),
-                        PhaseScope::Phase2 => phase2_active.contains(&trig.folder_id),
-                    };
+                    && crate::stt::is_bind_in_phase_scope(
+                        trig.phase_scope,
+                        &trig.folder_id,
+                        phase2_active,
+                        keep_base_folders,
+                    );
 
                 // Do NOT feed 0.0 into gate while audio is active and temporarily suppressed
                 // (e.g. SpeechFirst flicker) so locked gates cannot falsely re-arm mid-word.
@@ -1783,6 +1785,7 @@ mod tests {
 
         let enabled_folders: HashSet<String> = [DEFAULT_FOLDER_ID.to_string()].into_iter().collect();
         let no_phase2: HashSet<String> = HashSet::new();
+        let no_keep_base: HashSet<String> = HashSet::new();
 
         // Feed leading noise + word1 (quieter, faster) + ZERO pause + word2 (louder, slower) + ZERO pause + word3
         let mut combo = vec![0.002f32; 1600];
@@ -1799,6 +1802,7 @@ mod tests {
                 false,
                 &enabled_folders,
                 &no_phase2,
+                &no_keep_base,
                 &empty_overrides,
                 true,
                 true,
@@ -1896,6 +1900,7 @@ mod tests {
             let enabled_folders: HashSet<String> =
                 [DEFAULT_FOLDER_ID.to_string()].into_iter().collect();
             let no_phase2: HashSet<String> = HashSet::new();
+            let no_keep_base: HashSet<String> = HashSet::new();
             let overrides = HashMap::new();
 
             let mut stream = vec![0.0f32; 4800]; // 300 ms leading silence
@@ -1910,6 +1915,7 @@ mod tests {
                     false,
                     &enabled_folders,
                     &no_phase2,
+                    &no_keep_base,
                     &overrides,
                     true,
                     true,
@@ -2006,6 +2012,7 @@ mod tests {
 
         let enabled: HashSet<String> = [DEFAULT_FOLDER_ID.to_string()].into_iter().collect();
         let p2 = HashSet::new();
+        let kb = HashSet::new();
         let ov = HashMap::new();
 
         // While speech_busy (`allow_emit = true`, `allow_long_emit = false`):
@@ -2016,7 +2023,7 @@ mod tests {
         stream.extend(vec![0.0f32; 3200]);
         for chunk in stream.chunks(160) {
             clap_hits += clap_eng
-                .process_streaming(chunk, false, &enabled, &p2, &ov, true, false)
+                .process_streaming(chunk, false, &enabled, &p2, &kb, &ov, true, false)
                 .into_iter()
                 .filter(|h| h.status == "ACCEPTED")
                 .count();
@@ -2030,7 +2037,7 @@ mod tests {
         wstream.extend(vec![0.0f32; 3200]);
         for chunk in wstream.chunks(160) {
             word_hits += word_eng
-                .process_streaming(chunk, false, &enabled, &p2, &ov, true, false)
+                .process_streaming(chunk, false, &enabled, &p2, &kb, &ov, true, false)
                 .into_iter()
                 .filter(|h| h.status == "ACCEPTED")
                 .count();

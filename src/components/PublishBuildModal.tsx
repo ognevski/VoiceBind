@@ -122,7 +122,7 @@ export const PublishBuildModal: React.FC<PublishBuildModalProps> = ({
 
   return (
     <div className="liquid-overlay fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-      <div className="liquid-glass-modal custom-scroll max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-3xl p-6 space-y-4">
+      <div className="liquid-glass-modal modal-enter custom-scroll max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-3xl p-6 space-y-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2.5">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#BF5AF2]/20 border border-[#BF5AF2]/40">

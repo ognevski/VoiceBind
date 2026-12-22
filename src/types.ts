@@ -14,6 +14,7 @@ export interface BindFolder {
   iconUrl?: string | null;
   phase2Mode: Phase2Mode;
   phase2DurationSec: number;
+  keepBaseBindsActive?: boolean;
 }
 
 export interface Phase2StateEvent {

@@ -316,6 +316,8 @@ pub struct BindFolder {
     pub phase2_mode: Phase2Mode,
     #[serde(default = "default_phase2_duration_sec", alias = "phase2_duration_sec")]
     pub phase2_duration_sec: u64,
+    #[serde(default, alias = "keep_base_binds_active")]
+    pub keep_base_binds_active: bool,
 }
 
 impl BindFolder {
@@ -331,8 +333,18 @@ impl BindFolder {
             icon_url: None,
             phase2_mode: Phase2Mode::Timer,
             phase2_duration_sec: default_phase2_duration_sec(),
+            keep_base_binds_active: false,
         }
     }
+}
+
+/// Disables every folder in the config and clears the global `all_binds_disabled` flag
+/// so the user can re-enable any single folder in one click.
+pub fn disable_all_folders_in_config(cfg: &mut AppConfig) {
+    for folder in &mut cfg.folders {
+        folder.enabled = false;
+    }
+    cfg.settings.all_binds_disabled = false;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -935,5 +947,44 @@ mod tests {
         assert_eq!(cfg.binds.len(), 1);
         assert_eq!(cfg.binds[0].id, "custom-1");
         assert!(!cfg.settings.engine_precisions.contains_key("legacy_engine"));
+    }
+
+    #[test]
+    fn disable_all_folders_clears_global_flag_and_allows_reenable_one() {
+        let mut cfg = AppConfig::default();
+        cfg.folders.push(BindFolder {
+            id: "invoker".to_string(),
+            name: "Invoker".to_string(),
+            enabled: true,
+            icon_url: None,
+            phase2_mode: Phase2Mode::Timer,
+            phase2_duration_sec: 45,
+            keep_base_binds_active: false,
+        });
+        cfg.settings.all_binds_disabled = true;
+
+        disable_all_folders_in_config(&mut cfg);
+
+        assert!(!cfg.settings.all_binds_disabled);
+        assert!(cfg.folders.iter().all(|f| !f.enabled));
+
+        cfg.folders[1].enabled = true;
+        assert!(!cfg.folders[0].enabled);
+        assert!(cfg.folders[1].enabled);
+        assert!(!cfg.settings.all_binds_disabled);
+    }
+
+    #[test]
+    fn bind_folder_deserializes_without_keep_base_binds_active() {
+        let legacy_folder = r#"{
+            "id": "f1",
+            "name": "Legacy",
+            "enabled": true,
+            "phase2Mode": "timer",
+            "phase2DurationSec": 30
+        }"#;
+        let folder: BindFolder =
+            serde_json::from_str(legacy_folder).expect("legacy folder json must deserialize");
+        assert!(!folder.keep_base_binds_active);
     }
 }

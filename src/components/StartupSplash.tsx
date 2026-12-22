@@ -5,7 +5,8 @@ interface StartupSplashProps {
   onComplete: () => void;
 }
 
-const TOTAL_DURATION_MS = 3200;
+const TOTAL_DURATION_MS = 1700;
+const TIME_SCALE = 3200 / TOTAL_DURATION_MS;
 const WAVE_PATH_D =
   "M2 13a2 2 0 0 0 2-2V7a2 2 0 0 1 4 0v13a2 2 0 0 0 4 0V4a2 2 0 0 1 4 0v13a2 2 0 0 0 4 0v-4a2 2 0 0 1 2-2";
 const SPARK_COLORS = ["#00f5ff", "#38bdf8", "#2563eb", "#6366f1", "#a5f3fc"];
@@ -93,6 +94,21 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({ onComplete }) => {
     let startTs = performance.now();
     let prevTs = startTs;
     let finished = false;
+    const finishNow = () => {
+      if (finished) return;
+      finished = true;
+      window.cancelAnimationFrame(rafId);
+      onCompleteRef.current();
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        finishNow();
+      }
+    };
+    const rootEl = rootRef.current;
+    rootEl?.addEventListener("click", finishNow);
+    window.addEventListener("keydown", onKeyDown);
 
     const spawnSparkAtWaveProgress = (progress: number) => {
       const ctm = corePath.getScreenCTM();
@@ -127,7 +143,7 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({ onComplete }) => {
       const elapsedMs = now - startTs;
       const dt = Math.min(0.05, (now - prevTs) / 1000);
       prevTs = now;
-      const t = elapsedMs / 1000;
+      const t = (elapsedMs / 1000) * TIME_SCALE;
 
       // Global fade-out phase (2.3s - 3.2s)
       const fadeOutT = easeInOutCubic((t - 2.3) / 0.9);
@@ -282,9 +298,8 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({ onComplete }) => {
 
       if (elapsedMs < TOTAL_DURATION_MS) {
         rafId = window.requestAnimationFrame(tick);
-      } else if (!finished) {
-        finished = true;
-        onCompleteRef.current();
+      } else {
+        finishNow();
       }
     };
 
@@ -293,13 +308,15 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({ onComplete }) => {
     return () => {
       window.cancelAnimationFrame(rafId);
       window.removeEventListener("resize", resizeCanvas);
+      window.removeEventListener("keydown", onKeyDown);
+      rootEl?.removeEventListener("click", finishNow);
     };
   }, []);
 
   return (
     <div
       ref={rootRef}
-      className="fixed inset-0 z-[9999] flex items-center justify-center overflow-hidden select-none"
+      className="fixed inset-0 z-[9999] flex items-center justify-center overflow-hidden select-none cursor-pointer"
       style={{
         backgroundColor: "rgba(4, 7, 18, 0.88)",
         opacity: 0,

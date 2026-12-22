@@ -113,18 +113,18 @@
 }
 
 .liquid-glass-card {
-  background: rgba(255, 255, 255, 0.065);
+  background: rgba(15, 20, 34, 0.56);
   backdrop-filter: blur(20px) saturate(175%);
   -webkit-backdrop-filter: blur(20px) saturate(175%);
-  border: 1px solid rgba(255, 255, 255, 0.15);
+  border: 1px solid rgba(255, 255, 255, 0.10);
   box-shadow:
-    0 10px 30px rgba(0, 0, 0, 0.28),
-    inset 0 1px 1px rgba(255, 255, 255, 0.22);
+    0 10px 30px rgba(0, 0, 0, 0.30),
+    inset 0 1px 1px rgba(255, 255, 255, 0.14);
 }
 
 .liquid-glass-card:hover {
-  background: rgba(255, 255, 255, 0.09);
-  border-color: rgba(255, 255, 255, 0.22);
+  background: rgba(22, 28, 46, 0.64);
+  border-color: rgba(255, 255, 255, 0.16);
 }
 
 .liquid-glass-modal {
@@ -213,11 +213,6 @@ button:not(:disabled) {
     opacity 0.2s ease;
 }
 
-button:not(:disabled):not([role="switch"]):hover {
-  transform: translateY(-1px);
-  box-shadow: 0 6px 18px -6px rgba(10, 132, 255, 0.28);
-}
-
 button:not(:disabled):active {
   transform: scale(0.96);
   transition-duration: 0.1s;
@@ -296,6 +291,7 @@ button[role="switch"]:not(:disabled):active > span {
 }
 
 .btn-accent-shimmer:not(:disabled):hover {
+  transform: translateY(-1px);
   box-shadow:
     0 10px 26px -4px rgba(10, 132, 255, 0.62),
     0 0 18px rgba(56, 189, 248, 0.35),
@@ -303,6 +299,7 @@ button[role="switch"]:not(:disabled):active > span {
 }
 
 .btn-listen-pill:not(:disabled):hover {
+  transform: translateY(-1px);
   box-shadow:
     0 12px 30px -4px rgba(10, 132, 255, 0.68),
     0 0 22px rgba(56, 189, 248, 0.4),
@@ -394,4 +391,144 @@ input[type="range"].glass-slider:active::-webkit-slider-thumb {
 }
 .custom-scroll::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.28);
+}
+
+/* ============================================================================
+   Stage 3: Tab / Modal / Accordion Transitions, Bind Flash & Blue Fire Effect
+   ============================================================================ */
+
+@keyframes tabEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.tab-enter {
+  animation: tabEnter 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes modalEnter {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+}
+
+.modal-enter {
+  animation: modalEnter 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.collapse-grid {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms ease;
+}
+
+.collapse-grid[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.collapse-grid > .collapse-grid-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+@keyframes bindTriggeredFlash {
+  0% {
+    background-color: rgba(0, 245, 255, 0.22);
+    border-color: rgba(56, 189, 248, 0.85);
+    box-shadow:
+      0 0 22px -2px rgba(0, 245, 255, 0.55),
+      inset 0 0 18px -4px rgba(56, 189, 248, 0.4);
+  }
+  100% {
+    background-color: rgba(15, 20, 34, 0.56);
+    border-color: rgba(255, 255, 255, 0.1);
+    box-shadow:
+      0 10px 30px rgba(0, 0, 0, 0.3),
+      inset 0 1px 1px rgba(255, 255, 255, 0.14);
+  }
+}
+
+.bind-triggered-flash {
+  animation: bindTriggeredFlash 650ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes blueFireAuraPulse {
+  0%,
+  100% {
+    border-color: rgba(56, 189, 248, 0.68);
+    box-shadow:
+      0 0 16px -2px rgba(0, 229, 255, 0.30),
+      0 0 32px -6px rgba(10, 132, 255, 0.38),
+      0 -4px 18px -4px rgba(37, 65, 255, 0.32),
+      inset 0 1px 16px -4px rgba(0, 229, 255, 0.24);
+  }
+  50% {
+    border-color: rgba(153, 246, 255, 0.88);
+    box-shadow:
+      0 0 22px 0 rgba(0, 229, 255, 0.44),
+      0 0 40px -4px rgba(10, 132, 255, 0.48),
+      0 -8px 24px -4px rgba(37, 65, 255, 0.45),
+      inset 0 1px 22px -4px rgba(153, 246, 255, 0.32);
+  }
+}
+
+.blue-fire-aura {
+  border: 1px solid rgba(56, 189, 248, 0.72);
+  animation: blueFireAuraPulse 1.9s ease-in-out infinite;
+  will-change: box-shadow, border-color;
+}
+
+/* Simple Glass: hide WebGL flame canvas and keep a clean static electric border glow */
+.simple-glass .blue-fire-canvas {
+  display: none !important;
+}
+
+.simple-glass .blue-fire-aura {
+  animation: none !important;
+  border: 1px solid rgba(56, 189, 248, 0.82) !important;
+  box-shadow:
+    0 0 18px -2px rgba(10, 132, 255, 0.45),
+    inset 0 0 14px -4px rgba(0, 229, 255, 0.24) !important;
+}
+
+.simple-glass .tab-enter,
+.simple-glass .modal-enter,
+.simple-glass .bind-triggered-flash {
+  animation: none !important;
+}
+
+/* Focused blue flame indicator pulse for sidebar active Awakening badge */
+@keyframes blueFlameBadgePulse {
+  0%,
+  100% {
+    filter: drop-shadow(0 0 4px rgba(0, 245, 255, 0.7));
+    transform: scale(1);
+  }
+  50% {
+    filter: drop-shadow(0 0 8px rgba(56, 189, 248, 0.95));
+    transform: scale(1.12);
+  }
+}
+
+.blue-flame-badge {
+  animation: blueFlameBadgePulse 1.6s ease-in-out infinite;
+}
+
+.simple-glass .blue-flame-badge {
+  animation: none !important;
 }

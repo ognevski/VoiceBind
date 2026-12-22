@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { TopNav } from "./components/TopNav";
-import { StatusDock } from "./components/StatusDock";
+import { Sidebar } from "./components/Sidebar";
 import { BindsTab } from "./components/BindsTab";
 import { BindModal } from "./components/BindModal";
+import { AwakeningModal } from "./components/AwakeningModal";
 import { CatalogAuthModal } from "./components/CatalogAuthModal";
 import { CatalogTab } from "./components/CatalogTab";
 import { FolderModal } from "./components/FolderModal";
@@ -39,6 +39,7 @@ import type {
   MacroStep,
   ModelPrecision,
   Phase2StateEvent,
+  PhaseScope,
   SpeechPartialEvent,
   UiLanguage,
   WavDryRunSummary,
@@ -67,10 +68,29 @@ export const App: React.FC = () => {
   const [triggerCount, setTriggerCount] = useState(0);
   const [modalOpen, setModalOpen] = useState(false);
   const [editingBind, setEditingBind] = useState<BindEntry | null>(null);
+  const [bindModalInitialScope, setBindModalInitialScope] = useState<PhaseScope>("both");
   const [selectedFolderId, setSelectedFolderId] = useState<string | "all">("all");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("vb_sidebar_collapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
   const [folderModalOpen, setFolderModalOpen] = useState(false);
   const [editingFolder, setEditingFolder] = useState<BindFolder | null>(null);
+  const [awakeningModalState, setAwakeningModalState] = useState<{
+    open: boolean;
+    folder: BindFolder | null;
+    triggerBind: BindEntry | null;
+  }>({ open: false, folder: null, triggerBind: null });
   const [phase2States, setPhase2States] = useState<Record<string, Phase2StateEvent>>({});
+  const [lastTriggeredBind, setLastTriggeredBind] = useState<{
+    id: string;
+    seq: number;
+  } | null>(null);
+  const triggerFlashTimerRef = useRef<number | null>(null);
+  const triggerFlashSeqRef = useRef(0);
   const [catalogAuth, setCatalogAuth] = useState<{ token: string | null; user: CatalogUser | null }>(
     () => loadStoredAuth()
   );
@@ -89,6 +109,8 @@ export const App: React.FC = () => {
   const pendingSettingsRef = useRef<AppSettings | null>(null);
   const latestAllBindsDisabledRef = useRef(false);
   const catalogTokenRef = useRef<string | null>(catalogAuth.token);
+  const lastAuthVerifyAtRef = useRef(0);
+  const lastAuthVerifyTokenRef = useRef<string | null>(null);
   catalogTokenRef.current = catalogAuth.token;
   latestAllBindsDisabledRef.current = Boolean(config?.settings.allBindsDisabled);
 
@@ -196,6 +218,17 @@ export const App: React.FC = () => {
       const u3 = await listen<KeyTriggeredEvent>("key_triggered", (ev) => {
         const k = ev.payload;
         setTriggerCount((c) => c + 1);
+        if ((k.status ?? "ACCEPTED") === "ACCEPTED" && k.bindId) {
+          triggerFlashSeqRef.current += 1;
+          setLastTriggeredBind({ id: k.bindId, seq: triggerFlashSeqRef.current });
+          if (triggerFlashTimerRef.current !== null) {
+            window.clearTimeout(triggerFlashTimerRef.current);
+          }
+          triggerFlashTimerRef.current = window.setTimeout(() => {
+            setLastTriggeredBind(null);
+            triggerFlashTimerRef.current = null;
+          }, 680);
+        }
         setLogs((prev) => {
           const entry: LogEntry = {
             id: `k-${k.timestampMs}-${Math.random().toString(36).slice(2, 6)}`,
@@ -310,6 +343,10 @@ export const App: React.FC = () => {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
+      if (triggerFlashTimerRef.current !== null) {
+        window.clearTimeout(triggerFlashTimerRef.current);
+        triggerFlashTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -397,21 +434,37 @@ export const App: React.FC = () => {
     return () => window.clearInterval(id);
   }, [phase2States]);
 
-  const handleToggleAllBindsDisabled = async () => {
-    if (!config) return;
-    const nextDisabled = !Boolean(config.settings.allBindsDisabled);
-    latestAllBindsDisabledRef.current = nextDisabled;
+  const handleToggleSidebarCollapsed = () => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("vb_sidebar_collapsed", next ? "1" : "0");
+      } catch {
+        // ignore storage failures
+      }
+      return next;
+    });
+  };
+
+  const handleDisableAllFolders = async () => {
+    latestAllBindsDisabledRef.current = false;
     if (pendingSettingsRef.current) {
       pendingSettingsRef.current = {
         ...pendingSettingsRef.current,
-        allBindsDisabled: nextDisabled,
+        allBindsDisabled: false,
       };
     }
-    const updated = await invoke<AppConfig>("set_all_binds_disabled", {
-      disabled: nextDisabled,
-    });
-    latestAllBindsDisabledRef.current = Boolean(updated.settings.allBindsDisabled);
-    setConfig(updated);
+    try {
+      const updated = await invoke<AppConfig>("disable_all_folders");
+      latestAllBindsDisabledRef.current = Boolean(updated.settings.allBindsDisabled);
+      setConfig(updated);
+    } catch (err) {
+      console.error("disable_all_folders failed:", err);
+    }
+  };
+
+  const handleTogglePhase2 = (folderId: string) => {
+    void invoke("toggle_phase2", { folderId });
   };
 
   const handleSaveFolder = async (folder: BindFolder) => {
@@ -455,20 +508,26 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleResetPhase2 = (folderId: string) => {
-    void invoke("reset_phase2", { folderId });
-  };
-
   const handleVerifyCatalogSession = useCallback(async () => {
     const token = catalogAuth.token;
     if (!token) return;
+    if (
+      lastAuthVerifyTokenRef.current === token &&
+      Date.now() - lastAuthVerifyAtRef.current < 10 * 60_000
+    ) {
+      return;
+    }
     try {
       const freshUser = await authMe(token);
       if (catalogTokenRef.current !== token) return;
+      lastAuthVerifyTokenRef.current = token;
+      lastAuthVerifyAtRef.current = Date.now();
       setCatalogAuth({ token, user: freshUser });
     } catch (err) {
       if (catalogTokenRef.current !== token) return;
       if (err instanceof CatalogAuthError && err.status === 401) {
+        lastAuthVerifyTokenRef.current = null;
+        lastAuthVerifyAtRef.current = 0;
         clearStoredAuth();
         setCatalogAuth({ token: null, user: null });
       }
@@ -476,6 +535,8 @@ export const App: React.FC = () => {
   }, [catalogAuth.token]);
 
   const handleCatalogLogout = () => {
+    lastAuthVerifyTokenRef.current = null;
+    lastAuthVerifyAtRef.current = 0;
     clearStoredAuth();
     setCatalogAuth({ token: null, user: null });
   };
@@ -631,7 +692,7 @@ export const App: React.FC = () => {
   }
 
   const rootClasses = [
-    "relative flex h-screen w-screen flex-col overflow-hidden bg-[#05060b]",
+    "relative flex h-screen w-screen overflow-hidden bg-[#05060b]",
     animationsPaused ? "animations-paused" : "",
     config.settings.simpleGlass ? "simple-glass" : "",
   ]
@@ -639,50 +700,72 @@ export const App: React.FC = () => {
     .join(" ");
 
   return (
-    <div className={rootClasses}>
-      {/* Ambient Liquid Mesh Gradient Layer */}
+    <div className={rootClasses} data-vb-root="true">
+      {/* Ambient Liquid Mesh Gradient Layer (softened for readability) */}
       <div className="pointer-events-none fixed inset-0 overflow-hidden">
-        <div className="ambient-blob-a absolute -left-24 -top-24 h-[440px] w-[440px] rounded-full bg-[#0A84FF]/22 blur-[110px]" />
-        <div className="ambient-blob-b absolute right-[-80px] top-[15%] h-[420px] w-[420px] rounded-full bg-[#7E5BEF]/20 blur-[120px]" />
-        <div className="ambient-blob-c absolute bottom-[-120px] left-[28%] h-[400px] w-[460px] rounded-full bg-[#32ADE6]/18 blur-[120px]" />
+        <div className="ambient-blob-a absolute -left-24 -top-24 h-[440px] w-[440px] rounded-full bg-[#0A84FF]/14 blur-[110px]" />
+        <div className="ambient-blob-b absolute right-[-80px] top-[15%] h-[420px] w-[420px] rounded-full bg-[#7E5BEF]/12 blur-[120px]" />
+        <div className="ambient-blob-c absolute bottom-[-120px] left-[28%] h-[400px] w-[460px] rounded-full bg-[#32ADE6]/12 blur-[120px]" />
       </div>
 
-      {/* Foreground App Shell */}
-      <div className="relative z-10 flex h-full flex-col overflow-hidden">
-        <TopNav
+      {/* Two-column Foreground App Shell: Fixed Sidebar + Full-height Workspace */}
+      <div className="relative z-10 flex h-full w-full overflow-hidden">
+        <Sidebar
           t={t}
+          collapsed={sidebarCollapsed}
+          onToggleCollapsed={handleToggleSidebarCollapsed}
           activeTab={activeTab}
           onTabChange={setActiveTab}
+          triggerCount={triggerCount}
           language={config.settings.language}
           onLanguageChange={handleLanguageChange}
-          allBindsDisabled={Boolean(config.settings.allBindsDisabled)}
-          onToggleAllBindsDisabled={handleToggleAllBindsDisabled}
           onHideToTray={handleHideToTray}
-          triggerCount={triggerCount}
+          folders={config.folders ?? []}
+          binds={config.binds}
+          selectedFolderId={selectedFolderId}
+          onSelectFolder={setSelectedFolderId}
+          onAddFolder={() => {
+            setEditingFolder(null);
+            setFolderModalOpen(true);
+          }}
+          onImportFolder={handleImportFolder}
+          onDisableAllFolders={handleDisableAllFolders}
+          onToggleFolder={handleToggleFolder}
+          onEditFolder={(f) => {
+            setEditingFolder(f);
+            setFolderModalOpen(true);
+          }}
+          onExportFolder={handleExportFolder}
+          onPublishFolder={(folderId) => handleOpenPublish(folderId)}
+          onDeleteFolder={handleDeleteFolder}
+          phase2States={phase2States}
+          listening={listening}
+          noiseGateRms={config.settings.noiseGateRms}
+          sttMode={config.settings.sttMode}
+          localEngine={config.settings.localEngine}
+          enginePrecisions={config.settings.enginePrecisions ?? {}}
+          recognitionPriority={config.settings.recognitionPriority ?? "speech_first"}
+          status={status}
+          lastPartial={lastPartial}
+          onToggleListening={handleToggleListening}
         />
 
-        <main className="mx-5 my-3 flex-1 overflow-hidden">
+        <main
+          key={activeTab}
+          className="tab-enter min-w-0 flex-1 overflow-hidden px-5 py-4"
+        >
           {activeTab === "binds" && (
             <BindsTab
               t={t}
               folders={config.folders ?? []}
               selectedFolderId={selectedFolderId}
-              onSelectFolder={setSelectedFolderId}
-              onAddFolder={() => {
-                setEditingFolder(null);
-                setFolderModalOpen(true);
-              }}
-              onEditFolder={(f) => {
-                setEditingFolder(f);
-                setFolderModalOpen(true);
-              }}
-              onDeleteFolder={handleDeleteFolder}
               onToggleFolder={handleToggleFolder}
-              onExportFolder={handleExportFolder}
-              onPublishFolder={(folderId) => handleOpenPublish(folderId)}
-              onImportFolder={handleImportFolder}
+              onUpdateFolder={handleSaveFolder}
               phase2States={phase2States}
-              onResetPhase2={handleResetPhase2}
+              onTogglePhase2={handleTogglePhase2}
+              onOpenAwakeningModal={(folder, triggerBind) =>
+                setAwakeningModalState({ open: true, folder, triggerBind })
+              }
               binds={config.binds}
               activeLanguage={config.settings.language}
               sttMode={config.settings.sttMode}
@@ -690,12 +773,15 @@ export const App: React.FC = () => {
               enginePrecisions={config.settings.enginePrecisions ?? {}}
               recognitionPriority={config.settings.recognitionPriority ?? "speech_first"}
               catalog={catalog}
-              onAddBind={() => {
+              lastTriggeredBind={lastTriggeredBind}
+              onAddBind={(initialScope) => {
                 setEditingBind(null);
+                setBindModalInitialScope(initialScope ?? "both");
                 setModalOpen(true);
               }}
               onEditBind={(b) => {
                 setEditingBind(b);
+                setBindModalInitialScope(b.phaseScope ?? "both");
                 setModalOpen(true);
               }}
               onDeleteBind={handleDeleteBind}
@@ -711,6 +797,7 @@ export const App: React.FC = () => {
           {activeTab === "catalog" && (
             <CatalogTab
               t={t}
+              uiLanguage={uiLang}
               token={catalogAuth.token}
               user={catalogAuth.user}
               refreshKey={catalogRefreshKey}
@@ -795,19 +882,6 @@ export const App: React.FC = () => {
             />
           )}
         </main>
-
-        <StatusDock
-          t={t}
-          listening={listening}
-          noiseGateRms={config.settings.noiseGateRms}
-          sttMode={config.settings.sttMode}
-          localEngine={config.settings.localEngine}
-          enginePrecisions={config.settings.enginePrecisions ?? {}}
-          recognitionPriority={config.settings.recognitionPriority ?? "speech_first"}
-          status={status}
-          lastPartial={lastPartial}
-          onToggleListening={handleToggleListening}
-        />
       </div>
 
       <BindModal
@@ -820,6 +894,7 @@ export const App: React.FC = () => {
             ? selectedFolderId
             : config.folders?.[0]?.id ?? "general"
         }
+        initialPhaseScope={bindModalInitialScope}
         defaultLanguage={config.settings.language}
         defaultCooldownMs={config.settings.cooldownMs}
         defaultKeyHoldMs={config.settings.keyHoldMs}
@@ -833,6 +908,17 @@ export const App: React.FC = () => {
         editingFolder={editingFolder}
         onClose={() => setFolderModalOpen(false)}
         onSave={handleSaveFolder}
+      />
+
+      <AwakeningModal
+        t={t}
+        open={awakeningModalState.open}
+        folder={awakeningModalState.folder}
+        existingTrigger={awakeningModalState.triggerBind}
+        defaultLanguage={config.settings.language}
+        onClose={() => setAwakeningModalState({ open: false, folder: null, triggerBind: null })}
+        onSaveFolder={handleSaveFolder}
+        onSaveBind={handleSaveBind}
       />
 
       <CatalogAuthModal

@@ -31,11 +31,20 @@ export interface Translations {
     disableAllBinds: string;
     bindsDisabled: string;
     disableAllTooltip: string;
+    collapseSidebar: string;
+    expandSidebar: string;
   };
   folders: {
+    sectionTitle: string;
     all: string;
     addFolder: string;
     importJson: string;
+    disableAllFolders: string;
+    allFoldersDisabled: string;
+    disableAllFoldersTooltip: string;
+    searchPlaceholder: string;
+    noFoldersMatch: string;
+    menuTooltip: string;
     exportTooltip: string;
     editTooltip: string;
     deleteTooltip: string;
@@ -53,9 +62,32 @@ export interface Translations {
     phase2DurationLabel: string;
     phase2ActiveTimer: (sec: number) => string;
     phase2ActiveInfinite: string;
+    addAwakeningBtn: string;
+    editAwakeningBtn: string;
+    activateAwakeningBtn: string;
+    deactivateAwakeningBtn: string;
+    awakeningModalTitle: string;
+    awakeningModalSubtitle: string;
+    awakeningTriggerPhraseLabel: string;
+    awakeningTriggerPhrasePlaceholder: string;
+    awakeningTriggerModeLabel: string;
+    awakeningTriggerVoice: string;
+    awakeningTriggerSound: string;
+    awakeningSoundHint: string;
+    awakeningExistingTrigger: (name: string) => string;
+    keepBaseBindsLabel: string;
+    keepBaseBindsHint: string;
+    keepBaseActiveBadge: string;
+    hideBaseActiveBadge: string;
+    hiddenInPhase2Badge: string;
+    folderDisabledBadge: string;
+    addPhase2SkillBtn: string;
+    phase2SkillsCount: (count: number) => string;
+    awakeningNoTriggerHint: string;
     resetBtn: string;
     saveBtn: string;
     errEmptyName: string;
+    errEmptyAwakeningPhrase: string;
     folderLabel: string;
     triggersPhase2Label: string;
     triggersPhase2Hint: string;
@@ -90,6 +122,8 @@ export interface Translations {
     installedBtn: string;
     likeTooltip: string;
     likedTooltip: string;
+    dateToday: (time: string) => string;
+    dateYesterday: (time: string) => string;
     deleteTooltip: string;
     installedNotice: (name: string) => string;
     deletedNotice: (name: string) => string;
@@ -449,31 +483,63 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
       disableAllBinds: "Выкл. все бинды",
       bindsDisabled: "Бинды выключены",
       disableAllTooltip: "Мгновенно приостановить срабатывание всех биндов во всех папках",
+      collapseSidebar: "Свернуть панель",
+      expandSidebar: "Развернуть панель",
     },
     folders: {
+      sectionTitle: "Папки",
       all: "Все папки",
       addFolder: "Папка",
       importJson: "Импорт",
+      disableAllFolders: "Выкл. все",
+      allFoldersDisabled: "Все папки выключены",
+      disableAllFoldersTooltip: "Выключить все папки сразу, чтобы быстро включить только нужную",
+      searchPlaceholder: "Поиск папок...",
+      noFoldersMatch: "Папки не найдены",
+      menuTooltip: "Действия с папкой",
       exportTooltip: "Экспортировать папку в .json",
       editTooltip: "Настроить папку",
       deleteTooltip: "Удалить папку",
       enableTooltip: "Вкл / выкл папку",
       editTitle: "Редактировать папку",
       newTitle: "Новая папка (профиль)",
-      subtitle: "Группировка биндов, аватарка по ссылке и настройки Второй фазы",
+      subtitle: "Группировка биндов и аватарка по ссылке",
       nameLabel: "Название папки",
       namePlaceholder: "например: Инвокер, CS2, Стрим",
       iconUrlLabel: "Ссылка на картинку (URL)",
       iconUrlHint: "Прямая ссылка https://... без копирования файла на диск. При ошибке покажется первая буква.",
-      phase2Title: "Вторая фаза (Awakening)",
+      phase2Title: "Awakening · 2-я фаза",
       phase2Timer: "Таймер",
       phase2Infinite: "Бесконечная",
       phase2DurationLabel: "Длительность фазы",
       phase2ActiveTimer: (sec) => `Фаза 2: ${sec}с`,
       phase2ActiveInfinite: "Фаза 2: ∞",
+      addAwakeningBtn: "Добавить Awakening",
+      editAwakeningBtn: "Настроить",
+      activateAwakeningBtn: "Активировать",
+      deactivateAwakeningBtn: "Выключить",
+      awakeningModalTitle: "Настройка Awakening (2-я фаза)",
+      awakeningModalSubtitle: "Задайте фразу активации, длительность и поведение обычных биндов",
+      awakeningTriggerPhraseLabel: "Фраза активации (синонимы через запятую)",
+      awakeningTriggerPhrasePlaceholder: "например: пробуждение, ульта, awaken",
+      awakeningTriggerModeLabel: "Тип триггера",
+      awakeningTriggerVoice: "Голос",
+      awakeningTriggerSound: "Звук (DSP)",
+      awakeningSoundHint: "Звуковые образцы настраиваются в редакторе бинда после сохранения.",
+      awakeningExistingTrigger: (name) => `Триггер: ${name}`,
+      keepBaseBindsLabel: "Не скрывать обычные фразы во время Awakening",
+      keepBaseBindsHint: "Если включено, во 2-й фазе работают одновременно и бинды Фазы 1, и бинды Фазы 2.",
+      keepBaseActiveBadge: "Ф1 + Ф2 активны",
+      hideBaseActiveBadge: "Только Ф2 (Ф1 скрыты)",
+      hiddenInPhase2Badge: "скрыт в Ф2",
+      folderDisabledBadge: "Папка выключена",
+      addPhase2SkillBtn: "Скилл Ф2",
+      phase2SkillsCount: (count) => `Скиллов Ф2: ${count}`,
+      awakeningNoTriggerHint: "Можно активировать кнопкой или добавить фразу-триггер.",
       resetBtn: "Сбросить",
       saveBtn: "Сохранить папку",
       errEmptyName: "Введите название папки.",
+      errEmptyAwakeningPhrase: "Введите фразу активации для Awakening.",
       folderLabel: "Папка (профиль)",
       triggersPhase2Label: "Запускает Вторую фазу (Awakening)",
       triggersPhase2Hint: "Выполнит действие бинда и переведёт его папку во Вторую фазу",
@@ -486,7 +552,7 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
       phase2BadgeTrigger: "→ Ф2",
       phase2BadgeScope1: "Ф1",
       phase2BadgeScope2: "Ф2",
-      phase2LogStart: (name) => `🔥 Вторая фаза запущена: «${name}»`,
+      phase2LogStart: (name) => `Вторая фаза запущена: «${name}»`,
       phase2LogExpired: (name) => `Вторая фаза завершена (таймер): «${name}»`,
       phase2LogReset: (name) => `Вторая фаза сброшена: «${name}»`,
     },
@@ -507,7 +573,9 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
       installingBtn: "Установка…",
       installedBtn: "Установлено",
       likeTooltip: "Поставить лайк",
-      likedTooltip: "Вы уже оценили эту сборку",
+      likedTooltip: "Убрать лайк",
+      dateToday: (time) => `Сегодня, ${time}`,
+      dateYesterday: (time) => `Вчера, ${time}`,
       deleteTooltip: "Удалить сборку из каталога",
       installedNotice: (name) => `Папка «${name}» успешно импортирована в ваши бинды!`,
       deletedNotice: (name) => `Сборка «${name}» удалена из каталога.`,
@@ -962,31 +1030,63 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
       disableAllBinds: "Disable All",
       bindsDisabled: "Binds Disabled",
       disableAllTooltip: "Instantly suspend all binds across every folder",
+      collapseSidebar: "Collapse sidebar",
+      expandSidebar: "Expand sidebar",
     },
     folders: {
+      sectionTitle: "Folders",
       all: "All Folders",
       addFolder: "Folder",
       importJson: "Import",
+      disableAllFolders: "Disable All",
+      allFoldersDisabled: "All folders disabled",
+      disableAllFoldersTooltip: "Turn off every folder so you can quickly enable just the one you need",
+      searchPlaceholder: "Search folders...",
+      noFoldersMatch: "No folders found",
+      menuTooltip: "Folder actions",
       exportTooltip: "Export folder to .json",
       editTooltip: "Edit folder",
       deleteTooltip: "Delete folder",
       enableTooltip: "Enable / disable folder",
       editTitle: "Edit Folder",
       newTitle: "New Folder (Profile)",
-      subtitle: "Organize binds, avatar URL, and Phase 2 settings",
+      subtitle: "Organize binds and set an avatar URL",
       nameLabel: "Folder name",
       namePlaceholder: "e.g. Invoker, CS2, Stream",
       iconUrlLabel: "Image URL",
       iconUrlHint: "Direct https://... link (not copied to disk). Falls back to first letter if unreachable.",
-      phase2Title: "Phase 2 (Awakening)",
+      phase2Title: "Awakening · Phase 2",
       phase2Timer: "Timer",
       phase2Infinite: "Infinite",
       phase2DurationLabel: "Phase 2 duration",
       phase2ActiveTimer: (sec) => `Phase 2: ${sec}s`,
       phase2ActiveInfinite: "Phase 2: ∞",
+      addAwakeningBtn: "Add Awakening",
+      editAwakeningBtn: "Configure",
+      activateAwakeningBtn: "Activate",
+      deactivateAwakeningBtn: "Deactivate",
+      awakeningModalTitle: "Configure Awakening (Phase 2)",
+      awakeningModalSubtitle: "Set the activation trigger, duration, and base bind behavior",
+      awakeningTriggerPhraseLabel: "Activation phrase (comma-separated synonyms)",
+      awakeningTriggerPhrasePlaceholder: "e.g. awaken, ult, phase two",
+      awakeningTriggerModeLabel: "Trigger type",
+      awakeningTriggerVoice: "Voice",
+      awakeningTriggerSound: "Sound (DSP)",
+      awakeningSoundHint: "Sound samples can be recorded in the bind editor after saving.",
+      awakeningExistingTrigger: (name) => `Trigger: ${name}`,
+      keepBaseBindsLabel: "Keep regular phrases active during Awakening",
+      keepBaseBindsHint: "When enabled, both Phase 1 and Phase 2 binds stay active together.",
+      keepBaseActiveBadge: "P1 + P2 active",
+      hideBaseActiveBadge: "P2 only (P1 hidden)",
+      hiddenInPhase2Badge: "hidden in P2",
+      folderDisabledBadge: "Folder disabled",
+      addPhase2SkillBtn: "P2 Skill",
+      phase2SkillsCount: (count) => `P2 skills: ${count}`,
+      awakeningNoTriggerHint: "Activate manually or add a trigger phrase.",
       resetBtn: "Reset",
       saveBtn: "Save Folder",
       errEmptyName: "Enter a folder name.",
+      errEmptyAwakeningPhrase: "Enter an activation phrase for Awakening.",
       folderLabel: "Folder (profile)",
       triggersPhase2Label: "Triggers Phase 2 (Awakening)",
       triggersPhase2Hint: "Performs this bind's action and switches its folder into Phase 2",
@@ -999,7 +1099,7 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
       phase2BadgeTrigger: "→ P2",
       phase2BadgeScope1: "P1",
       phase2BadgeScope2: "P2",
-      phase2LogStart: (name) => `🔥 Phase 2 started: "${name}"`,
+      phase2LogStart: (name) => `Phase 2 started: "${name}"`,
       phase2LogExpired: (name) => `Phase 2 ended (timer): "${name}"`,
       phase2LogReset: (name) => `Phase 2 reset: "${name}"`,
     },
@@ -1020,7 +1120,9 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
       installingBtn: "Installing…",
       installedBtn: "Installed",
       likeTooltip: "Like this build",
-      likedTooltip: "You already liked this build",
+      likedTooltip: "Remove like",
+      dateToday: (time) => `Today, ${time}`,
+      dateYesterday: (time) => `Yesterday, ${time}`,
       deleteTooltip: "Delete build from catalog",
       installedNotice: (name) => `Folder "${name}" imported into your binds!`,
       deletedNotice: (name) => `Build "${name}" deleted from catalog.`,

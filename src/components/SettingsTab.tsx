@@ -238,56 +238,18 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
       id: "groq",
       title: t.settings.groqTitle,
       subtitle: t.settings.groqSubtitle,
-      icon: <Globe className="h-4 w-4 text-[#BF5AF2]" />,
+      icon: <Globe className="h-4 w-4 text-[#64D2FF]" />,
     },
     {
       id: "deepgram",
       title: t.settings.deepgramTitle,
       subtitle: t.settings.deepgramSubtitle,
-      icon: <Radio className="h-4 w-4 text-[#30D158]" />,
+      icon: <Radio className="h-4 w-4 text-[#64D2FF]" />,
     },
   ];
 
   return (
     <div className="custom-scroll h-full overflow-y-auto pr-1 space-y-4">
-      {/* 0. UI Language Switcher */}
-      <section className="liquid-glass-card flex flex-wrap items-center justify-between gap-4 rounded-3xl p-5">
-        <div className="flex items-start gap-3">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#0A84FF]/20 border border-[#0A84FF]/35">
-            <Languages className="h-4.5 w-4.5 text-[#64D2FF]" />
-          </div>
-          <div>
-            <h3 className="text-sm font-semibold text-white">{t.settings.uiLanguageTitle}</h3>
-            <p className="mt-0.5 text-xs text-white/50">{t.settings.uiLanguageDesc}</p>
-          </div>
-        </div>
-
-        <div className="flex items-center rounded-2xl bg-black/35 p-1 border border-white/12">
-          {(
-            [
-              { id: "ru", label: `${t.settings.russianLabel} (RU)` },
-              { id: "en", label: `${t.settings.englishLabel} (EN)` },
-            ] as const
-          ).map((item) => {
-            const active = uiLanguage === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => update("uiLanguage", item.id, true)}
-                className={`rounded-xl px-4 py-1.5 text-xs font-semibold transition-all cursor-pointer ${
-                  active
-                    ? "bg-[#0A84FF] text-white shadow-[0_2px_12px_rgba(10,132,255,0.45),inset_0_1px_1px_rgba(255,255,255,0.35)]"
-                    : "text-white/60 hover:text-white"
-                }`}
-              >
-                {item.label}
-              </button>
-            );
-          })}
-        </div>
-      </section>
-
       {/* 1. STT Engine Selector */}
       <section className="liquid-glass-card rounded-3xl p-5 space-y-4">
         <div className="flex items-center justify-between gap-2">
@@ -321,7 +283,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         {/* Quick 3-Mode Preset Switcher: Instant / Fast Words / Accurate */}
         <div className="space-y-1.5">
           <div className="text-[11px] font-medium text-white/60">{t.settings.threeModesTitle}</div>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 rounded-2xl bg-black/30 p-1.5 border border-white/10">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 rounded-2xl bg-black/30 p-1.5 border border-white/[0.08]">
             {(
               [
                 {
@@ -329,7 +291,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   active: settings.recognitionPriority === "sound_only",
                   title: t.settings.modeInstantTitle,
                   desc: t.settings.modeInstantDesc,
-                  accent: "bg-[#BF5AF2]/22 border-[#BF5AF2]/55",
+                  accent: "bg-[#0A84FF]/18 border-[#38BDF8]/45",
                   apply: () =>
                     onUpdateSettings(
                       { ...settings, recognitionPriority: "sound_only" },
@@ -344,7 +306,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     settings.localEngine === "kws",
                   title: t.settings.modeFastWordsTitle,
                   desc: t.settings.modeFastWordsDesc,
-                  accent: "bg-[#64D2FF]/20 border-[#64D2FF]/55",
+                  accent: "bg-[#0A84FF]/18 border-[#38BDF8]/45",
                   apply: () =>
                     onUpdateSettings(
                       {
@@ -367,7 +329,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     settings.localEngine === "gigaam_parakeet",
                   title: t.settings.modeAccurateTitle,
                   desc: t.settings.modeAccurateDesc,
-                  accent: "bg-[#30D158]/20 border-[#30D158]/50",
+                  accent: "bg-[#0A84FF]/18 border-[#38BDF8]/45",
                   apply: () =>
                     onUpdateSettings(
                       {
@@ -390,7 +352,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 onClick={preset.apply}
                 className={`rounded-xl border px-3 py-2 text-left transition-all cursor-pointer ${
                   preset.active
-                    ? `${preset.accent} shadow-[inset_0_1px_1px_rgba(255,255,255,0.22)]`
+                    ? `${preset.accent} shadow-[inset_0_1px_1px_rgba(255,255,255,0.18)]`
                     : "border-transparent bg-transparent hover:bg-white/[0.05]"
                 }`}
               >
@@ -402,7 +364,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         </div>
 
         {/* Segmented Glass Engine Switcher */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 rounded-2xl bg-black/30 p-1.5 border border-white/10">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 rounded-2xl bg-black/30 p-1.5 border border-white/[0.08]">
           {engines.map((eng) => {
             const active = settings.sttMode === eng.id;
             return (
@@ -412,11 +374,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 onClick={() => update("sttMode", eng.id, true)}
                 className={`flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-left transition-all cursor-pointer border ${
                   active
-                    ? "bg-white/14 border-white/25 shadow-[inset_0_1px_1px_rgba(255,255,255,0.28),0_8px_20px_rgba(0,0,0,0.3)]"
+                    ? "bg-white/12 border-white/[0.18] shadow-[inset_0_1px_1px_rgba(255,255,255,0.2),0_8px_20px_rgba(0,0,0,0.28)]"
                     : "bg-transparent border-transparent hover:bg-white/[0.05] text-white/70"
                 }`}
               >
-                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-black/35 border border-white/12">
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-black/35 border border-white/[0.08]">
                   {eng.icon}
                 </div>
                 <div className="min-w-0">
@@ -451,7 +413,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
 
         {/* Cloud API configuration when Groq / OpenAI or Deepgram is active */}
         {settings.sttMode !== "local" && (
-          <div className="rounded-2xl bg-black/25 border border-white/12 p-4 space-y-3.5">
+          <div className="rounded-2xl bg-black/25 border border-white/[0.08] p-4 space-y-3.5">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               {/* API Key */}
               <div className={settings.sttMode === "deepgram" ? "" : "md:col-span-2"}>
@@ -623,32 +585,28 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
               </span>
             </Tooltip>
           </div>
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 rounded-2xl bg-black/30 p-1.5 border border-white/10">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 rounded-2xl bg-black/30 p-1.5 border border-white/[0.08]">
             {(
               [
                 {
                   id: "speech_first" as RecognitionPriority,
                   title: t.settings.prioritySpeechFirst,
                   desc: t.settings.prioritySpeechFirstDesc,
-                  accent: "bg-[#0A84FF]/22 border-[#0A84FF]/50",
                 },
                 {
                   id: "sound_first" as RecognitionPriority,
                   title: t.settings.prioritySoundFirst,
                   desc: t.settings.prioritySoundFirstDesc,
-                  accent: "bg-[#BF5AF2]/22 border-[#BF5AF2]/50",
                 },
                 {
                   id: "speech_only" as RecognitionPriority,
                   title: t.settings.prioritySpeechOnly,
                   desc: t.settings.prioritySpeechOnlyDesc,
-                  accent: "bg-[#30D158]/20 border-[#30D158]/50",
                 },
                 {
                   id: "sound_only" as RecognitionPriority,
                   title: t.settings.prioritySoundOnly,
                   desc: t.settings.prioritySoundOnlyDesc,
-                  accent: "bg-[#FF9F0A]/20 border-[#FF9F0A]/50",
                 },
               ]
             ).map((opt) => {
@@ -660,7 +618,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   onClick={() => update("recognitionPriority", opt.id, true)}
                   className={`rounded-xl px-3 py-2.5 text-left border transition-all cursor-pointer ${
                     active
-                      ? `${opt.accent} shadow-[inset_0_1px_1px_rgba(255,255,255,0.22)]`
+                      ? "bg-[#0A84FF]/18 border-[#38BDF8]/45 shadow-[inset_0_1px_1px_rgba(255,255,255,0.16)]"
                       : "bg-transparent border-transparent hover:bg-white/[0.05]"
                   }`}
                 >
@@ -673,9 +631,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         </div>
 
         {/* Listening Mode & Discord PTT Protection */}
-        <div className="space-y-3 rounded-2xl bg-black/25 border border-white/12 p-4">
+        <div className="space-y-3 rounded-2xl bg-black/25 border border-white/[0.08] p-4">
           <div className="text-xs font-semibold text-white">{t.settings.listenModeTitle}</div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 rounded-xl bg-black/30 p-1 border border-white/10">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 rounded-xl bg-black/30 p-1 border border-white/[0.08]">
             {(
               [
                 {
@@ -751,8 +709,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                   title={t.settings.discordPttKeyLabel}
                   className={`min-w-[78px] rounded-xl border px-2.5 py-1 font-mono text-xs font-bold uppercase cursor-pointer ${
                     capturingPttKey
-                      ? "bg-[#5865F2]/30 border-[#8B95FF] text-white"
-                      : "bg-black/40 hover:bg-white/[0.08] border-white/20 text-white"
+                      ? "bg-[#0A84FF]/25 border-[#64D2FF] text-[#64D2FF]"
+                      : "bg-black/40 hover:bg-white/[0.08] border-white/[0.12] text-white"
                   }`}
                 >
                   {capturingPttKey ? "…" : settings.discordPttKey || "v"}
@@ -767,7 +725,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 }
                 className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors duration-200 cursor-pointer ${
                   settings.discordPttSuppression
-                    ? "bg-[#5865F2] border-[#8B95FF]/60 shadow-[0_0_12px_rgba(88,101,242,0.45)]"
+                    ? "bg-[#30D158] border-[#6EE78F]/50 shadow-[0_0_12px_rgba(48,209,88,0.4)]"
                     : "bg-white/15 border-white/20"
                 }`}
               >
@@ -782,7 +740,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
         </div>
 
         {/* Global Phase 2 Reset Hotkey */}
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-black/25 border border-[#FF9F0A]/25 px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-black/25 border border-white/[0.08] px-4 py-3">
           <div>
             <div className="text-xs font-semibold text-white">
               {t.settings.phase2ResetHotkeyLabel}
@@ -801,8 +759,8 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             }}
             className={`min-w-[88px] rounded-xl border px-3.5 py-1.5 font-mono text-xs font-bold uppercase cursor-pointer ${
               capturingResetKey
-                ? "bg-[#FF9F0A]/25 border-[#FF9F0A] text-[#FFD08A] shadow-[0_0_14px_rgba(255,159,10,0.4)]"
-                : "bg-black/40 hover:bg-white/[0.08] border-white/20 text-white"
+                ? "bg-[#0A84FF]/25 border-[#38BDF8] text-[#BAE6FD] shadow-[0_0_14px_rgba(56,189,248,0.35)]"
+                : "bg-black/40 hover:bg-white/[0.08] border-white/[0.12] text-white"
             }`}
           >
             {capturingResetKey ? "…" : settings.phase2ResetHotkey || "f8"}
@@ -979,6 +937,46 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                 }`}
               />
             </button>
+          </div>
+        </div>
+
+        <div className="h-px bg-white/[0.08]" />
+
+        {/* UI Language Switcher (moved to the very bottom) */}
+        <div className="flex flex-wrap items-center justify-between gap-4 pt-1">
+          <div className="flex items-start gap-3">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#0A84FF]/16 border border-[#0A84FF]/28">
+              <Languages className="h-4 w-4 text-[#64D2FF]" />
+            </div>
+            <div>
+              <h3 className="text-xs font-semibold text-white">{t.settings.uiLanguageTitle}</h3>
+              <p className="mt-0.5 text-[11px] text-white/50">{t.settings.uiLanguageDesc}</p>
+            </div>
+          </div>
+
+          <div className="flex items-center rounded-xl bg-black/35 p-1 border border-white/[0.08]">
+            {(
+              [
+                { id: "ru", label: `${t.settings.russianLabel} (RU)` },
+                { id: "en", label: `${t.settings.englishLabel} (EN)` },
+              ] as const
+            ).map((item) => {
+              const active = uiLanguage === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => update("uiLanguage", item.id, true)}
+                  className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-all cursor-pointer ${
+                    active
+                      ? "bg-[#0A84FF] text-white shadow-[0_2px_10px_rgba(10,132,255,0.4),inset_0_1px_1px_rgba(255,255,255,0.3)]"
+                      : "text-white/60 hover:text-white"
+                  }`}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
           </div>
         </div>
       </section>

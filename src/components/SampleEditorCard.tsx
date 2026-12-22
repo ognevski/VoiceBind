@@ -295,7 +295,7 @@ export const SampleEditorCard: React.FC<SampleEditorCardProps> = ({
           type="button"
           disabled={controlsLocked || !info}
           onClick={onAutoTrim}
-          className="inline-flex items-center gap-1 rounded-lg bg-[#BF5AF2]/18 hover:bg-[#BF5AF2]/30 border border-[#BF5AF2]/35 px-2 py-1 text-[10px] font-semibold text-[#E5B8FF] disabled:opacity-35 cursor-pointer"
+          className="inline-flex items-center gap-1 rounded-lg bg-white/[0.07] hover:bg-white/[0.13] border border-white/12 px-2 py-1 text-[10px] font-semibold text-white/80 hover:text-white disabled:opacity-35 cursor-pointer"
         >
           <Wand2 className="h-3 w-3" />
           <span>{t.modal.autoTrimBtn}</span>
@@ -305,7 +305,7 @@ export const SampleEditorCard: React.FC<SampleEditorCardProps> = ({
           type="button"
           disabled={controlsLocked || !info}
           onClick={onDenoise}
-          className="inline-flex items-center gap-1 rounded-lg bg-[#30D158]/16 hover:bg-[#30D158]/28 border border-[#30D158]/35 px-2 py-1 text-[10px] font-semibold text-[#7CEB98] disabled:opacity-35 cursor-pointer"
+          className="inline-flex items-center gap-1 rounded-lg bg-white/[0.07] hover:bg-white/[0.13] border border-white/12 px-2 py-1 text-[10px] font-semibold text-white/80 hover:text-white disabled:opacity-35 cursor-pointer"
         >
           <Sparkles className="h-3 w-3" />
           <span>{t.modal.denoiseBtn}</span>

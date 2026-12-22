@@ -12,7 +12,7 @@ import {
 import type { Translations } from "../i18n";
 import type { CatalogUser } from "../types";
 
-const DISCORD_POLL_INTERVAL_MS = 2_000;
+const DISCORD_POLL_INTERVAL_MS = 3_000;
 const DISCORD_POLL_TIMEOUT_MS = 180_000; // 3 minutes
 
 type AuthStep = "form" | "verify" | "discord_wait";
@@ -246,7 +246,7 @@ export const CatalogAuthModal: React.FC<CatalogAuthModalProps> = ({
 
   return (
     <div className="liquid-overlay fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-      <div className="liquid-glass-modal w-full max-w-md rounded-3xl p-6 space-y-4">
+      <div className="liquid-glass-modal modal-enter w-full max-w-md rounded-3xl p-6 space-y-4">
         {/* Header */}
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2.5">

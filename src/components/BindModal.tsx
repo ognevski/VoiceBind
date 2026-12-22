@@ -38,6 +38,7 @@ interface BindModalProps {
   editingBind: BindEntry | null;
   folders: BindFolder[];
   defaultFolderId: string;
+  initialPhaseScope?: PhaseScope;
   defaultLanguage: Language;
   defaultCooldownMs: number;
   defaultKeyHoldMs: number;
@@ -149,6 +150,7 @@ export const BindModal: React.FC<BindModalProps> = ({
   editingBind,
   folders,
   defaultFolderId,
+  initialPhaseScope = "both",
   defaultLanguage,
   defaultCooldownMs,
   defaultKeyHoldMs,
@@ -393,7 +395,7 @@ export const BindModal: React.FC<BindModalProps> = ({
       setLanguage(defaultLanguage);
       setFolderId(defaultFolderId);
       setTriggersPhase2(false);
-      setPhaseScope("both");
+      setPhaseScope(initialPhaseScope);
       setPhase2PhrasesInput("");
       setCooldownInput("");
       setHoldUnit("ms");
@@ -402,7 +404,7 @@ export const BindModal: React.FC<BindModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, editingBind, defaultLanguage]);
+  }, [open, editingBind, defaultLanguage, initialPhaseScope]);
 
   useEffect(() => {
     if (!capturing) return;
@@ -641,7 +643,7 @@ export const BindModal: React.FC<BindModalProps> = ({
     let cleanMacroSteps: MacroStep[] | null = null;
     if (actionType === "key") {
       cleanKey = keyInput.trim().toLowerCase();
-      if (!cleanKey) {
+      if (!cleanKey && !triggersPhase2) {
         setError(t.modal.errEmptyKey);
         return;
       }
@@ -1325,7 +1327,7 @@ export const BindModal: React.FC<BindModalProps> = ({
           )}
 
           {/* Folder + Phase 2 / Awakening controls */}
-          <div className="rounded-2xl bg-black/25 border border-white/12 p-3.5 space-y-3">
+          <div className="rounded-2xl bg-black/25 border border-white/[0.08] p-3.5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label className="text-xs font-medium text-white/75">
                 {t.folders.folderLabel}
@@ -1333,7 +1335,7 @@ export const BindModal: React.FC<BindModalProps> = ({
               <select
                 value={folderId}
                 onChange={(e) => setFolderId(e.target.value)}
-                className="rounded-xl bg-black/40 border border-white/15 px-3 py-1.5 text-xs text-white focus:border-[#0A84FF] focus:outline-none"
+                className="rounded-xl bg-black/40 border border-white/[0.12] px-3 py-1.5 text-xs text-white focus:border-[#0A84FF] focus:outline-none"
               >
                 {folders.map((f) => (
                   <option key={f.id} value={f.id} className="bg-[#0e1220]">
@@ -1348,11 +1350,11 @@ export const BindModal: React.FC<BindModalProps> = ({
                 type="checkbox"
                 checked={triggersPhase2}
                 onChange={(e) => setTriggersPhase2(e.target.checked)}
-                className="mt-0.5 h-4 w-4 accent-[#FF9F0A] rounded cursor-pointer"
+                className="mt-0.5 h-4 w-4 accent-[#0A84FF] rounded cursor-pointer"
               />
               <div>
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#FFD08A]">
-                  <Flame className="h-3.5 w-3.5 text-[#FF9F0A]" />
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#A5F3FC]">
+                  <Flame className="h-3.5 w-3.5 text-[#00F5FF]" />
                   <span>{t.folders.triggersPhase2Label}</span>
                 </div>
                 <p className="text-[10px] text-white/45">{t.folders.triggersPhase2Hint}</p>
@@ -1363,7 +1365,7 @@ export const BindModal: React.FC<BindModalProps> = ({
               <span className="mb-1.5 block text-[11px] font-medium text-white/65">
                 {t.folders.phaseScopeLabel}
               </span>
-              <div className="grid grid-cols-3 gap-1 rounded-xl bg-black/35 p-1 border border-white/10">
+              <div className="grid grid-cols-3 gap-1 rounded-xl bg-black/35 p-1 border border-white/[0.08]">
                 {(
                   [
                     { id: "both" as PhaseScope, label: t.folders.scopeBoth },
@@ -1378,7 +1380,7 @@ export const BindModal: React.FC<BindModalProps> = ({
                     className={`rounded-lg py-1 text-[11px] font-semibold cursor-pointer ${
                       phaseScope === opt.id
                         ? opt.id === "phase2"
-                          ? "bg-[#FF9F0A]/80 text-white"
+                          ? "bg-[#0A84FF]/85 text-white shadow-[0_0_10px_rgba(0,245,255,0.28)]"
                           : "bg-[#0A84FF] text-white"
                         : "text-white/55 hover:text-white"
                     }`}
@@ -1399,7 +1401,7 @@ export const BindModal: React.FC<BindModalProps> = ({
                   value={phase2PhrasesInput}
                   onChange={(e) => setPhase2PhrasesInput(e.target.value)}
                   placeholder={t.folders.phase2PhrasesPlaceholder}
-                  className="w-full rounded-xl bg-black/35 border border-white/12 px-3 py-2 text-xs text-white placeholder:text-white/30 focus:border-[#FF9F0A] focus:outline-none"
+                  className="w-full rounded-xl bg-black/35 border border-white/[0.12] px-3 py-2 text-xs text-white placeholder:text-white/30 focus:border-[#38BDF8] focus:outline-none"
                 />
               </div>
             )}

@@ -185,28 +185,41 @@ export const LiveLogTab: React.FC<LiveLogTabProps> = ({
           logs.map((item) => {
             if (item.kind === "phase2") {
               const active = Boolean(item.phase2Active);
+              const isEmergency = item.phase2Reason === "emergency_stop";
               return (
                 <div
                   key={item.id}
                   className={`flex flex-wrap items-center justify-between gap-2 rounded-2xl border px-4 py-2 ${
-                    active
-                      ? "bg-gradient-to-r from-[#FF9F0A]/22 via-[#FF453A]/12 to-transparent border-[#FF9F0A]/45"
-                      : "bg-white/[0.04] border-white/12"
+                    isEmergency
+                      ? "bg-gradient-to-r from-[#FF453A]/20 via-[#FF453A]/10 to-transparent border-[#FF453A]/40"
+                      : active
+                        ? "bg-gradient-to-r from-[#00E5FF]/18 via-[#0A84FF]/14 to-transparent border-[#38BDF8]/40"
+                        : "bg-white/[0.04] border-white/[0.10]"
                   }`}
                 >
                   <div className="flex items-center gap-2.5">
                     <span
                       className={`flex h-6 w-6 items-center justify-center rounded-lg ${
-                        active
-                          ? "bg-[#FF9F0A]/25 text-[#FFD08A]"
-                          : "bg-white/10 text-white/55"
+                        isEmergency
+                          ? "bg-[#FF453A]/22 text-[#FF6961]"
+                          : active
+                            ? "bg-[#0A84FF]/22 text-[#00E5FF]"
+                            : "bg-white/10 text-white/55"
                       }`}
                     >
-                      <Flame className="h-3.5 w-3.5" />
+                      {isEmergency ? (
+                        <ShieldAlert className="h-3.5 w-3.5" />
+                      ) : (
+                        <Flame className={`h-3.5 w-3.5 ${active ? "fill-[#38BDF8]/40" : ""}`} />
+                      )}
                     </span>
                     <span
                       className={`text-xs font-semibold ${
-                        active ? "text-[#FFD08A]" : "text-white/70"
+                        isEmergency
+                          ? "text-[#FF8B84]"
+                          : active
+                            ? "text-[#99F6FF]"
+                            : "text-white/70"
                       }`}
                     >
                       {item.text}
