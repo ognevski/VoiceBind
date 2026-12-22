@@ -14,6 +14,7 @@ pub struct ModelLangStatus {
     pub lang: String,
     pub int8_installed: bool,
     pub fp32_installed: bool,
+    pub supports_int8: bool,
     pub supports_fp32: bool,
     pub int8_size_bytes: u64,
     pub fp32_size_bytes: u64,
@@ -94,6 +95,7 @@ enum ExtractKind {
     KwsRu { fp32: bool },
     KwsEn { fp32: bool },
     GigaAmRu,
+    ToneRu,
     ParakeetEn { fp32: bool },
     WhisperMultiFp32,
 }
@@ -126,9 +128,15 @@ pub fn normalize_precision(raw: &str) -> &'static str {
 pub fn engine_languages(engine: LocalEngineId) -> &'static [&'static str] {
     if engine.is_multilingual() {
         &["multi"]
+    } else if engine.is_russian_only() {
+        &["ru"]
     } else {
         &["ru", "en"]
     }
+}
+
+pub fn supports_int8(engine: LocalEngineId, lang: &str) -> bool {
+    !(engine == LocalEngineId::Tone && lang == "ru")
 }
 
 pub fn supports_fp32(engine: LocalEngineId, lang: &str) -> bool {
@@ -136,6 +144,9 @@ pub fn supports_fp32(engine: LocalEngineId, lang: &str) -> bool {
 }
 
 pub fn effective_precision(engine: LocalEngineId, lang: &str, requested: &str) -> &'static str {
+    if engine == LocalEngineId::Tone {
+        return "fp32";
+    }
     let norm = normalize_precision(requested);
     if norm == "fp32" && supports_fp32(engine, lang) {
         "fp32"
@@ -153,6 +164,7 @@ fn approx_size_bytes(engine: LocalEngineId, lang: &str, precision: &str) -> u64 
         (LocalEngineId::GigaamParakeet, "ru", _) => 236_000_000,
         (LocalEngineId::GigaamParakeet, "en", "int8") => 140_000_000,
         (LocalEngineId::GigaamParakeet, "en", "fp32") => 477_000_000,
+        (LocalEngineId::Tone, "ru", _) => 285_000_000,
         (LocalEngineId::Whisper, "multi", "int8") => 161_000_000,
         (LocalEngineId::Whisper, "multi", "fp32") => 292_000_000,
         _ => 100_000_000,
@@ -278,6 +290,40 @@ fn find_single_model_in_dir(dir: &Path, fp32: bool) -> Option<ResolvedSingleMode
     Some(ResolvedSingleModelFiles { model, tokens })
 }
 
+fn find_tone_in_dir(dir: &Path) -> Option<ResolvedSingleModelFiles> {
+    let tokens = dir.join("tokens.txt");
+    if !tokens.is_file() {
+        return None;
+    }
+    let files = dir_files(dir);
+    // Official T-one release ships FP32 `model.onnx`; accept `model.int8.onnx` as fallback if supplied.
+    let model = select_onnx(&files, "model", true)
+        .or_else(|| select_onnx(&files, "model", false))?;
+    Some(ResolvedSingleModelFiles { model, tokens })
+}
+
+pub fn resolve_tone_files(
+    app_data_dir: &Path,
+    model_roots: &[PathBuf],
+) -> Option<ResolvedSingleModelFiles> {
+    let primary = model_slot_dir(app_data_dir, LocalEngineId::Tone, "ru", "fp32");
+    if let Some(found) = find_tone_in_dir(&primary) {
+        return Some(found);
+    }
+    for root in model_roots {
+        for candidate in [
+            root.join("t_one").join("ru").join("fp32"),
+            root.join("t_one").join("ru"),
+            root.join("t_one"),
+        ] {
+            if let Some(found) = find_tone_in_dir(&candidate) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 fn find_whisper_in_dir(dir: &Path, fp32: bool) -> Option<ResolvedWhisperFiles> {
     let tokens = ["base-tokens.txt", "tokens.txt"]
         .iter()
@@ -363,6 +409,11 @@ pub fn is_slot_ready(
                     .is_some()
             }
         }
+        LocalEngineId::Tone => {
+            lang == "ru"
+                && precision == "fp32"
+                && resolve_tone_files(app_data_dir, model_roots).is_some()
+        }
         LocalEngineId::Whisper => resolve_whisper_files(app_data_dir, model_roots, precision).is_some(),
     }
 }
@@ -385,13 +436,19 @@ fn dir_size_bytes(dir: &Path) -> u64 {
 
 fn slot_disk_bytes(
     app_data_dir: &Path,
-    _model_roots: &[PathBuf],
+    model_roots: &[PathBuf],
     engine: LocalEngineId,
     lang: &str,
     precision: &str,
 ) -> u64 {
     let primary = model_slot_dir(app_data_dir, engine, lang, precision);
-    dir_size_bytes(&primary)
+    let primary_bytes = dir_size_bytes(&primary);
+    if primary_bytes > 0 || engine != LocalEngineId::Tone {
+        return primary_bytes;
+    }
+    resolve_tone_files(app_data_dir, model_roots)
+        .and_then(|f| f.model.parent().map(dir_size_bytes))
+        .unwrap_or(0)
 }
 
 pub fn build_models_catalog(
@@ -413,7 +470,9 @@ pub fn build_models_catalog(
             let mut any_installed = false;
 
             for &lang in engine_languages(engine) {
-                let int8_ready = is_slot_ready(app_data_dir, model_roots, engine, lang, "int8");
+                let has_int8_variant = supports_int8(engine, lang);
+                let int8_ready = has_int8_variant
+                    && is_slot_ready(app_data_dir, model_roots, engine, lang, "int8");
                 let has_fp32_variant = supports_fp32(engine, lang);
                 let fp32_ready = has_fp32_variant
                     && is_slot_ready(app_data_dir, model_roots, engine, lang, "fp32");
@@ -438,12 +497,14 @@ pub fn build_models_catalog(
                 }
 
                 let managed_lang_dir = models_root_dir(app_data_dir).join(engine.as_str()).join(lang);
-                let can_delete = managed_lang_dir.exists() && (int8_ready || fp32_ready);
+                let can_delete = managed_lang_dir.exists() && dir_size_bytes(&managed_lang_dir.join("fp32")) > 0
+                    || managed_lang_dir.exists() && dir_size_bytes(&managed_lang_dir.join("int8")) > 0;
 
                 langs_status.push(ModelLangStatus {
                     lang: lang.to_string(),
                     int8_installed: int8_ready,
                     fp32_installed: fp32_ready,
+                    supports_int8: has_int8_variant,
                     supports_fp32: has_fp32_variant,
                     int8_size_bytes: if int8_disk > 0 {
                         int8_disk
@@ -460,7 +521,7 @@ pub fn build_models_catalog(
                 });
             }
 
-            let lang_ready = if is_multilingual {
+            let lang_ready = if is_multilingual || engine.is_russian_only() {
                 langs_status.first().map(|s| s.active_installed).unwrap_or(false)
             } else {
                 let target_lang = match active_lang {
@@ -503,6 +564,10 @@ fn validate_lang_for_engine(engine: LocalEngineId, lang: &str) -> Result<String,
         if norm == "multi" || norm == "ru" || norm == "en" {
             return Ok("multi".to_string());
         }
+    } else if engine.is_russian_only() {
+        if norm == "ru" {
+            return Ok("ru".to_string());
+        }
     } else if norm == "ru" || norm == "en" {
         return Ok(norm);
     }
@@ -544,6 +609,11 @@ fn download_source_for(
             url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-ctc-giga-am-v2-russian-2025-04-19.tar.bz2",
             archive_name: "gigaam-v2-ru-int8.tar.bz2",
             kind: ExtractKind::GigaAmRu,
+        }),
+        (LocalEngineId::Tone, "ru", _) => Ok(DownloadSource::TarBz2 {
+            url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-t-one-russian-2025-09-08.tar.bz2",
+            archive_name: "t-one-ru.tar.bz2",
+            kind: ExtractKind::ToneRu,
         }),
         (LocalEngineId::GigaamParakeet, "en", "int8") => Ok(DownloadSource::TarBz2 {
             url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet_tdt_transducer_110m-en-36000-int8.tar.bz2",
@@ -953,6 +1023,7 @@ fn should_extract_entry(lower_name: &str, kind: ExtractKind) -> bool {
             }
         }
         ExtractKind::GigaAmRu => lower_name == "tokens.txt" || lower_name == "model.int8.onnx",
+        ExtractKind::ToneRu => lower_name == "tokens.txt" || lower_name == "model.onnx",
         ExtractKind::ParakeetEn { fp32 } => {
             if lower_name == "tokens.txt" {
                 return true;
@@ -1136,5 +1207,19 @@ mod tests {
             effective_precision(LocalEngineId::Whisper, "multi", "fp32"),
             "fp32"
         );
+    }
+
+    #[test]
+    fn tone_model_metadata_and_extract_filter() {
+        assert_eq!(engine_languages(LocalEngineId::Tone), &["ru"]);
+        assert_eq!(effective_precision(LocalEngineId::Tone, "ru", "int8"), "fp32");
+        assert!(!supports_int8(LocalEngineId::Tone, "ru"));
+        assert!(supports_fp32(LocalEngineId::Tone, "ru"));
+        assert!(validate_lang_for_engine(LocalEngineId::Tone, "ru").is_ok());
+        assert!(validate_lang_for_engine(LocalEngineId::Tone, "en").is_err());
+        assert!(should_extract_entry("model.onnx", ExtractKind::ToneRu));
+        assert!(should_extract_entry("tokens.txt", ExtractKind::ToneRu));
+        assert!(!should_extract_entry("test.wav", ExtractKind::ToneRu));
+        assert_eq!(LocalEngineId::from_str("t_one"), Some(LocalEngineId::Tone));
     }
 }

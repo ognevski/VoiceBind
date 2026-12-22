@@ -147,6 +147,8 @@ impl Default for RecognitionPriority {
 #[serde(rename_all = "snake_case")]
 pub enum LocalEngineId {
     GigaamParakeet,
+    #[serde(rename = "t_one")]
+    Tone,
     Kws,
     Whisper,
 }
@@ -159,6 +161,7 @@ impl<'de> Deserialize<'de> for LocalEngineId {
         let raw = String::deserialize(deserializer)?;
         match raw.trim().to_ascii_lowercase().as_str() {
             "gigaam_parakeet" => Ok(LocalEngineId::GigaamParakeet),
+            "t_one" | "tone" => Ok(LocalEngineId::Tone),
             "kws" => Ok(LocalEngineId::Kws),
             "whisper" => Ok(LocalEngineId::Whisper),
             _ => Ok(LocalEngineId::GigaamParakeet),
@@ -167,8 +170,9 @@ impl<'de> Deserialize<'de> for LocalEngineId {
 }
 
 impl LocalEngineId {
-    pub const ALL: [LocalEngineId; 3] = [
+    pub const ALL: [LocalEngineId; 4] = [
         LocalEngineId::GigaamParakeet,
+        LocalEngineId::Tone,
         LocalEngineId::Kws,
         LocalEngineId::Whisper,
     ];
@@ -176,6 +180,7 @@ impl LocalEngineId {
     pub fn as_str(&self) -> &'static str {
         match self {
             LocalEngineId::GigaamParakeet => "gigaam_parakeet",
+            LocalEngineId::Tone => "t_one",
             LocalEngineId::Kws => "kws",
             LocalEngineId::Whisper => "whisper",
         }
@@ -184,6 +189,7 @@ impl LocalEngineId {
     pub fn from_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "gigaam_parakeet" => Some(LocalEngineId::GigaamParakeet),
+            "t_one" | "tone" => Some(LocalEngineId::Tone),
             "kws" => Some(LocalEngineId::Kws),
             "whisper" => Some(LocalEngineId::Whisper),
             _ => None,
@@ -197,12 +203,21 @@ impl LocalEngineId {
     pub fn is_multilingual(&self) -> bool {
         matches!(self, LocalEngineId::Whisper)
     }
+
+    pub fn is_russian_only(&self) -> bool {
+        matches!(self, LocalEngineId::Tone)
+    }
 }
 
 pub fn default_engine_precisions() -> HashMap<String, String> {
     let mut map = HashMap::new();
     for eng in LocalEngineId::ALL {
-        map.insert(eng.as_str().to_string(), "int8".to_string());
+        let prec = if eng == LocalEngineId::Tone {
+            "fp32"
+        } else {
+            "int8"
+        };
+        map.insert(eng.as_str().to_string(), prec.to_string());
     }
     map
 }
@@ -231,6 +246,12 @@ fn default_discord_ptt_key() -> String {
 
 fn default_emergency_stop_hotkey() -> String {
     "f10".to_string()
+}
+
+pub const DEFAULT_VAD_MIN_SILENCE_SEC: f32 = 0.15;
+
+fn default_vad_min_silence_sec() -> f32 {
+    DEFAULT_VAD_MIN_SILENCE_SEC
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -395,6 +416,8 @@ pub struct AppSettings {
     pub discord_ptt_key: String,
     #[serde(default = "default_emergency_stop_hotkey", alias = "emergency_stop_hotkey")]
     pub emergency_stop_hotkey: String,
+    #[serde(default = "default_vad_min_silence_sec", alias = "vad_min_silence_sec")]
+    pub vad_min_silence_sec: f32,
 }
 
 impl Default for AppSettings {
@@ -429,6 +452,7 @@ impl Default for AppSettings {
             discord_ptt_suppression: false,
             discord_ptt_key: default_discord_ptt_key(),
             emergency_stop_hotkey: default_emergency_stop_hotkey(),
+            vad_min_silence_sec: DEFAULT_VAD_MIN_SILENCE_SEC,
         }
     }
 }
@@ -633,9 +657,13 @@ pub fn sanitize_config(cfg: &mut AppConfig) {
     for eng in LocalEngineId::ALL {
         let key = eng.as_str();
         if let Some(raw) = cfg.settings.engine_precisions.get(key) {
-            let p = match raw.trim().to_ascii_lowercase().as_str() {
-                "fp32" => "fp32",
-                _ => "int8",
+            let p = if eng == LocalEngineId::Tone {
+                "fp32"
+            } else {
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    "fp32" => "fp32",
+                    _ => "int8",
+                }
             };
             normalized_precisions.insert(key.to_string(), p.to_string());
         }
@@ -647,6 +675,10 @@ pub fn sanitize_config(cfg: &mut AppConfig) {
     cfg.settings.key_hold_ms = cfg.settings.key_hold_ms.clamp(15, 100);
     cfg.settings.fuzzy_threshold = cfg.settings.fuzzy_threshold.clamp(0.70, 1.00);
     cfg.settings.groq_vad_silence_ms = cfg.settings.groq_vad_silence_ms.clamp(150, 1000);
+    if !cfg.settings.vad_min_silence_sec.is_finite() {
+        cfg.settings.vad_min_silence_sec = DEFAULT_VAD_MIN_SILENCE_SEC;
+    }
+    cfg.settings.vad_min_silence_sec = cfg.settings.vad_min_silence_sec.clamp(0.08, 1.50);
     if cfg.settings.groq_base_url.trim().is_empty() {
         cfg.settings.groq_base_url = "https://api.groq.com/openai/v1/audio/transcriptions".to_string();
     }

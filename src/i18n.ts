@@ -94,6 +94,20 @@ export interface Translations {
     installedNotice: (name: string) => string;
     deletedNotice: (name: string) => string;
     errEmptyFolderData: string;
+    previewTitle: (name: string) => string;
+    previewSummary: (total: number) => string;
+    previewMacrosHeading: (count: number) => string;
+    previewNoMacros: string;
+    previewSanitizedWarning: (
+      launchCount: number,
+      winKeyBinds: number,
+      macroSteps: number,
+      emptyMacros: number
+    ) => string;
+    previewRemovedStepsBadge: (count: number) => string;
+    previewEmptyMacroDropped: string;
+    previewConfirmBtn: string;
+    previewCancelBtn: string;
     loginTitle: string;
     registerTitle: string;
     authSubtitle: string;
@@ -294,6 +308,7 @@ export interface Translations {
     downloadSmartBtn: (langBadge: string) => string;
     downloadGigaamRuBtn: string;
     downloadParakeetEnBtn: string;
+    downloadToneRuBtn: string;
     downloadingLabel: string;
     menuBtnTooltip: string;
     menuLanguages: string;
@@ -304,6 +319,9 @@ export interface Translations {
     menuInt8: string;
     menuFp32: string;
     menuGigaamInt8Note: string;
+    menuToneFp32Note: string;
+    toneRuOnlyWarning: string;
+    toneSwitchToRuBtn: string;
     menuDownloadAction: string;
     menuInstalledLabel: string;
     menuDeleteLangTooltip: string;
@@ -398,6 +416,8 @@ export function engineShortName(engine: LocalEngineId | string): string {
   switch (engine) {
     case "gigaam_parakeet":
       return "GigaAM / Parakeet";
+    case "t_one":
+      return "T-one RU";
     case "kws":
       return "KWS";
     case "whisper":
@@ -489,6 +509,22 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
       installedNotice: (name) => `Папка «${name}» успешно импортирована в ваши бинды!`,
       deletedNotice: (name) => `Сборка «${name}» удалена из каталога.`,
       errEmptyFolderData: "Сервер вернул пустые данные папки.",
+      previewTitle: (name) => `Проверка импорта: «${name}»`,
+      previewSummary: (total) => `Будет добавлено биндов: ${total}`,
+      previewMacrosHeading: (count) => `Макросы в сборке (${count}) — проверьте шаги:`,
+      previewNoMacros: "В этой сборке нет макросов.",
+      previewSanitizedWarning: (launchCount, winKeyBinds, macroSteps, emptyMacros) => {
+        const parts: string[] = [];
+        if (launchCount > 0) parts.push(`запуск программ: ${launchCount}`);
+        if (winKeyBinds > 0) parts.push(`бинды с Win/Meta: ${winKeyBinds}`);
+        if (macroSteps > 0) parts.push(`шаги макросов с Win/Meta: ${macroSteps}`);
+        if (emptyMacros > 0) parts.push(`опустевшие макросы: ${emptyMacros}`);
+        return `Удалено при проверке безопасности — ${parts.join(", ")}.`;
+      },
+      previewRemovedStepsBadge: (count) => `удалено шагов: ${count}`,
+      previewEmptyMacroDropped: "Макрос полностью удалён (содержал только запрещённые клавиши).",
+      previewConfirmBtn: "Установить сборку",
+      previewCancelBtn: "Отмена",
       loginTitle: "Вход в каталог",
       registerTitle: "Регистрация в каталоге",
       authSubtitle: "Нужен только для публикации и удаления своих сборок",
@@ -697,6 +733,7 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
       downloadSmartBtn: (langBadge) => `Скачать (${langBadge})`,
       downloadGigaamRuBtn: "Скачать GigaAM v2 (RU)",
       downloadParakeetEnBtn: "Скачать Parakeet (EN)",
+      downloadToneRuBtn: "Скачать T-one (RU)",
       downloadingLabel: "Загрузка…",
       menuBtnTooltip: "Языки, квантование и удаление",
       menuLanguages: "Языки",
@@ -707,6 +744,9 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
       menuInt8: "INT8 (Быстрая)",
       menuFp32: "FP32 (Точная)",
       menuGigaamInt8Note: "GigaAM v2 (RU) доступен только в INT8 · Parakeet (EN) поддерживает FP32",
+      menuToneFp32Note: "T-one (RU) поставляется только в FP32 (model.onnx, 8 кГц)",
+      toneRuOnlyWarning: "T-one поддерживает только русский язык. Переключите язык распознавания на RU для работы команд.",
+      toneSwitchToRuBtn: "Переключить на RU",
       menuDownloadAction: "Скачать",
       menuInstalledLabel: "Скачана",
       menuDeleteLangTooltip: "Удалить этот язык",
@@ -718,6 +758,13 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
           latency: "~200–350 мс",
           badge: "★ Рекомендуемая",
           badgeTone: "recommended",
+        },
+        t_one: {
+          title: "T-one (RU Streaming · 8 кГц)",
+          desc: "Потоковая русская CTC-модель (блоки ~300 мс, 8 кГц) — быстрый отклик прямо на промежуточном тексте без VAD",
+          latency: "~150–300 мс",
+          badge: "RU · 8 кГц",
+          badgeTone: "stable",
         },
         kws: {
           title: "Keyword Spotter (KWS)",
@@ -867,6 +914,10 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
           title: "GigaAM v2 (RU) / Parakeet TDT (EN)",
           body: "Фишка: самый стабильный и точный движок — профильные модели отдельно для русского (GigaAM v2) и английского (Parakeet TDT) с Silero VAD.",
         },
+        t_one: {
+          title: "T-one (RU Streaming · 8 кГц)",
+          body: "Фишка: потоковая русская CTC-модель от VoiceKit (блоки ~300 мс, частота 8 кГц). Срабатывает на промежуточных результатах без ожидания Silero VAD.",
+        },
         kws: {
           title: "Keyword Spotter (KWS)",
           body: "Фишка: мгновенно ищет строго фразы ваших биндов по keywords.txt и игнорирует постороннюю речь без мусорного текста.",
@@ -959,6 +1010,22 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
       installedNotice: (name) => `Folder "${name}" imported into your binds!`,
       deletedNotice: (name) => `Build "${name}" deleted from catalog.`,
       errEmptyFolderData: "Server returned empty folder data.",
+      previewTitle: (name) => `Import review: "${name}"`,
+      previewSummary: (total) => `Binds to import: ${total}`,
+      previewMacrosHeading: (count) => `Macros in build (${count}) — review all steps:`,
+      previewNoMacros: "No macros in this build.",
+      previewSanitizedWarning: (launchCount, winKeyBinds, macroSteps, emptyMacros) => {
+        const parts: string[] = [];
+        if (launchCount > 0) parts.push(`launch actions: ${launchCount}`);
+        if (winKeyBinds > 0) parts.push(`Win/Meta key binds: ${winKeyBinds}`);
+        if (macroSteps > 0) parts.push(`Win/Meta macro steps: ${macroSteps}`);
+        if (emptyMacros > 0) parts.push(`emptied macros: ${emptyMacros}`);
+        return `Removed during safety sanitization — ${parts.join(", ")}.`;
+      },
+      previewRemovedStepsBadge: (count) => `steps removed: ${count}`,
+      previewEmptyMacroDropped: "Macro dropped entirely (contained only blocked keys).",
+      previewConfirmBtn: "Install Build",
+      previewCancelBtn: "Cancel",
       loginTitle: "Sign In",
       registerTitle: "Create Account",
       authSubtitle: "Only required to publish or delete your own builds",
@@ -1167,6 +1234,7 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
       downloadSmartBtn: (langBadge) => `Download (${langBadge})`,
       downloadGigaamRuBtn: "Download GigaAM v2 (RU)",
       downloadParakeetEnBtn: "Download Parakeet (EN)",
+      downloadToneRuBtn: "Download T-one (RU)",
       downloadingLabel: "Downloading…",
       menuBtnTooltip: "Languages, quantization, and disk management",
       menuLanguages: "Languages",
@@ -1177,6 +1245,9 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
       menuInt8: "INT8 (Fast)",
       menuFp32: "FP32 (Accurate)",
       menuGigaamInt8Note: "GigaAM v2 (RU) is INT8-only upstream · Parakeet (EN) supports FP32",
+      menuToneFp32Note: "T-one (RU) ships as FP32 only (model.onnx, 8 kHz)",
+      toneRuOnlyWarning: "T-one supports Russian only. Switch speech recognition language to RU to trigger Russian binds.",
+      toneSwitchToRuBtn: "Switch to RU",
       menuDownloadAction: "Download",
       menuInstalledLabel: "Installed",
       menuDeleteLangTooltip: "Delete this language",
@@ -1188,6 +1259,13 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
           latency: "~200–350 ms",
           badge: "★ Recommended",
           badgeTone: "recommended",
+        },
+        t_one: {
+          title: "T-one (RU Streaming · 8 kHz)",
+          desc: "Streaming Russian CTC model (~300 ms blocks, 8 kHz) — triggers directly on partial transcripts without VAD",
+          latency: "~150–300 ms",
+          badge: "RU · 8 kHz",
+          badgeTone: "stable",
         },
         kws: {
           title: "Keyword Spotter (KWS)",
@@ -1336,6 +1414,10 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
         gigaam_parakeet: {
           title: "GigaAM v2 (RU) / Parakeet TDT (EN)",
           body: "Highlights: top stability & accuracy — dedicated models for Russian (GigaAM v2) and English (Parakeet TDT) paired with Silero VAD.",
+        },
+        t_one: {
+          title: "T-one (RU Streaming · 8 kHz)",
+          body: "Highlights: streaming Russian CTC model from VoiceKit (~300 ms blocks, 8 kHz). Matches commands on partial transcripts without waiting for Silero VAD.",
         },
         kws: {
           title: "Keyword Spotter (KWS)",

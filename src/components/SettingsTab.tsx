@@ -175,7 +175,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   updateRef.current = update;
 
   const activeLocalPrecision: ModelPrecision =
-    settings.enginePrecisions?.[settings.localEngine] === "fp32" ? "fp32" : "int8";
+    settings.localEngine === "t_one"
+      ? "fp32"
+      : settings.enginePrecisions?.[settings.localEngine] === "fp32"
+        ? "fp32"
+        : "int8";
   const activeEngineStatus = catalog?.engines.find((e) => e.id === settings.localEngine);
 
   const handleSetEnginePrecision = (
@@ -302,7 +306,9 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
                     `${engineShortName(settings.localEngine)} · ${
                       activeEngineStatus.isMultilingual
                         ? "RU+EN"
-                        : settings.language.toUpperCase()
+                        : settings.localEngine === "t_one"
+                          ? "RU"
+                          : settings.language.toUpperCase()
                     } · ${activeLocalPrecision.toUpperCase()}`
                   )
                 : t.settings.modelMissingBadge}
@@ -437,6 +443,7 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
             onSetEnginePrecision={handleSetEnginePrecision}
             onDownloadModel={onDownloadModel}
             onDeleteModel={onDeleteModel}
+            onSwitchSpeechLanguage={(lang) => update("language", lang, true)}
           />
         )}
 

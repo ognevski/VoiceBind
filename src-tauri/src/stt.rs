@@ -3,7 +3,9 @@ use crate::audio::{
     AudioCapture, AudioChunk, AudioRingConsumer, CausalDenoiser, FRAME_HOP_SAMPLES,
     TARGET_SAMPLE_RATE,
 };
-use crate::cloud::{DeepgramEngine, GroqOpenAiEngine};
+use crate::cloud::{
+    is_cloud_response_expired, DeepgramEngine, GroqOpenAiEngine, CLOUD_RESPONSE_TTL_MS,
+};
 use crate::config::{
     format_macro_label, ActionType, AppSettings, BindEntry, BindFolder, Language, ListenMode,
     LocalEngineId, MacroStep, Phase2Mode, PhaseScope, RecognitionPriority, SttMode, TriggerType,
@@ -11,17 +13,19 @@ use crate::config::{
 };
 use crate::keys::KeyExecutor;
 use crate::models::{
-    effective_precision, resolve_silero_vad_path, resolve_single_model_files,
+    effective_precision, resolve_silero_vad_path, resolve_single_model_files, resolve_tone_files,
     resolve_transducer_files, resolve_whisper_files, ResolvedSingleModelFiles,
     ResolvedTransducerFiles, ResolvedWhisperFiles,
 };
 use crate::sound_trigger::SoundTriggerEngine;
-use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{bounded, select, Receiver, RecvTimeoutError, Sender};
 use serde::Serialize;
 use sherpa_onnx::{
-    KeywordSpotter, KeywordSpotterConfig, OfflineNemoEncDecCtcModelConfig, OfflineRecognizer,
-    OfflineRecognizerConfig, OfflineTransducerModelConfig, OfflineWhisperModelConfig, OnlineStream, OnlineTransducerModelConfig, SileroVadModelConfig,
-    VadModelConfig, VoiceActivityDetector,
+    KeywordSpotter, KeywordSpotterConfig, LinearResampler, OfflineNemoEncDecCtcModelConfig,
+    OfflineRecognizer, OfflineRecognizerConfig, OfflineTransducerModelConfig,
+    OfflineWhisperModelConfig, OnlineRecognizer, OnlineRecognizerConfig, OnlineStream,
+    OnlineToneCtcModelConfig, OnlineTransducerModelConfig, SileroVadModelConfig, VadModelConfig,
+    VoiceActivityDetector,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -39,8 +43,20 @@ const SPEECH_CLAIM_SOUND_SUPPRESS_MS: u64 = 250;
 /// Throttle UI `voice_level` emits to 25 FPS (40 ms) so 10 ms audio hops never spam WebView IPC.
 const VOICE_LEVEL_INTERVAL: Duration = Duration::from_millis(40);
 const DIAGNOSTICS_INTERVAL: Duration = Duration::from_millis(500);
-const ACTIVE_POLL_TIMEOUT: Duration = Duration::from_millis(2);
 const IDLE_POLL_TIMEOUT: Duration = Duration::from_millis(25);
+const KWS_SILENCE_FLUSH_MS: u64 = 120;
+const KWS_SILENCE_FLUSH_SAMPLES: usize =
+    (TARGET_SAMPLE_RATE as usize * KWS_SILENCE_FLUSH_MS as usize) / 1000; // 1_920 samples (120 ms)
+const KWS_TAIL_PADDING_SAMPLES: usize = 12_800; // 0.8 s trailing silence at 16 kHz
+static KWS_TAIL_ZEROS: [f32; KWS_TAIL_PADDING_SAMPLES] = [0.0; KWS_TAIL_PADDING_SAMPLES];
+const TONE_SAMPLE_RATE: i32 = 8_000;
+const TONE_SILENCE_FLUSH_MS: u64 = 140;
+const TONE_SILENCE_FLUSH_SAMPLES: usize =
+    (TARGET_SAMPLE_RATE as usize * TONE_SILENCE_FLUSH_MS as usize) / 1000; // 2_240 samples at 16 kHz
+// 0.4 s trailing silence at 8 kHz so the final word clears T-one's ~300 ms streaming block.
+const TONE_TAIL_PADDING_SAMPLES_8K: usize = 3_200;
+static TONE_TAIL_ZEROS_8K: [f32; TONE_TAIL_PADDING_SAMPLES_8K] =
+    [0.0; TONE_TAIL_PADDING_SAMPLES_8K];
 
 /// Lock-free-style atomic snapshot holder providing the exact `load()` / `store()` API
 /// of `arc-swap` safely in std Rust (zero `unsafe`, ~10 ns uncontended SRWLOCK read).
@@ -115,6 +131,14 @@ pub struct SttTranscript {
     /// Sample interval `[start_sample, end_sample)` at 16 kHz for overlap-based deduplication
     /// on repeated back-to-back identical words (e.g. «бласт бласт»).
     pub span: Option<(u64, u64)>,
+    /// PTT session generation tagged by cloud engines to discard stale late replies.
+    pub ptt_gen: Option<u64>,
+    /// Timestamp when the cloud utterance ended / request was dispatched (for TTL checks).
+    pub sent_at: Option<Instant>,
+    /// Optional KWS/pipeline wait duration from last active speech frame to decode start.
+    pub wait_ms: Option<u64>,
+    /// Optional raw inference duration.
+    pub infer_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -146,6 +170,9 @@ pub trait SttEngine: Send {
     fn is_speech_active(&self) -> bool {
         false
     }
+    /// Advances a streaming partial matcher's consumed word prefix after matching `count` words
+    /// from the emitted unconsumed suffix (used by T-one partial command matching).
+    fn advance_consumed_words(&mut self, _count: usize) {}
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -600,6 +627,7 @@ fn run_pipeline_loop(
     cmd_rx: Receiver<PipelineCommand>,
     on_listening_change: impl Fn(bool) + Send + 'static,
 ) {
+    crate::audio::elevate_current_thread_priority();
     let mut matcher = BindMatcher::new(&binds);
     let mut sound_engine = SoundTriggerEngine::new(&app_data_dir, &model_roots, &binds);
     let mut denoiser = CausalDenoiser::new(TARGET_SAMPLE_RATE);
@@ -616,6 +644,8 @@ fn run_pipeline_loop(
     let mut last_tick_at = Instant::now();
     let mut sample_recorder: Option<Sender<AudioChunk>> = None;
     let mut active_capture: Option<(AudioCapture, AudioRingConsumer)> = None;
+    let ptt_generation = Arc::new(AtomicU64::new(0));
+    let mut prev_triggers_allowed = false;
 
     let store_context = |all_disabled: bool, en_folders: &HashSet<String>, p2: &Phase2Tracker, bs: &[BindEntry]| {
         let gen = next_gen.fetch_add(1, Ordering::Relaxed);
@@ -627,8 +657,8 @@ fn run_pipeline_loop(
         |s: &AppSettings, b: &[BindEntry]| -> Result<Box<dyn SttEngine>, String> {
             match s.stt_mode {
                 SttMode::Local => build_local_engine(&app_data_dir, &model_roots, s, b),
-                SttMode::Deepgram => Ok(Box::new(DeepgramEngine::new(s)?)),
-                SttMode::Groq => Ok(Box::new(GroqOpenAiEngine::new(s)?)),
+                SttMode::Deepgram => Ok(Box::new(DeepgramEngine::new(s, Arc::clone(&ptt_generation))?)),
+                SttMode::Groq => Ok(Box::new(GroqOpenAiEngine::new(s, Arc::clone(&ptt_generation))?)),
             }
         };
 
@@ -885,6 +915,9 @@ fn run_pipeline_loop(
                     let device_changed = new_settings.input_device != settings.input_device;
                     let lang_changed = new_settings.language != settings.language;
                     let ui_lang_changed = new_settings.ui_language != settings.ui_language;
+                    let vad_silence_changed =
+                        (new_settings.vad_min_silence_sec - settings.vad_min_silence_sec).abs()
+                            > 1e-4;
                     let just_disabled_all =
                         !settings.all_binds_disabled && new_settings.all_binds_disabled;
                     let cloud_creds_changed = new_settings.deepgram_api_key
@@ -920,7 +953,8 @@ fn run_pipeline_loop(
 
                     let lang_requires_reload = lang_changed
                         && (settings.stt_mode != SttMode::Local
-                            || !settings.local_engine.is_multilingual());
+                            || (!settings.local_engine.is_multilingual()
+                                && !settings.local_engine.is_russian_only()));
 
                     let need_rebuild = speech_enabled
                         && (!prev_speech_enabled
@@ -929,6 +963,9 @@ fn run_pipeline_loop(
                             || precision_changed
                             || lang_requires_reload
                             || cloud_creds_changed
+                            || (vad_silence_changed
+                                && settings.stt_mode == SttMode::Local
+                                && settings.local_engine.needs_vad())
                             || (settings.stt_mode == SttMode::Local && engine.is_none()));
 
                     if !speech_enabled {
@@ -1014,6 +1051,21 @@ fn run_pipeline_loop(
         let ptt_suppressed = settings.discord_ptt_suppression
             && discord_ptt_down.load(Ordering::Relaxed);
         let triggers_allowed = hold_active && !ptt_suppressed;
+        if prev_triggers_allowed && !triggers_allowed {
+            // PTT released (or Discord PTT pressed): bump session generation and clear all
+            // unfinished VAD/decoder/cloud buffers so trailing audio never leaks into the next press.
+            let next_ptt_gen = ptt_generation.fetch_add(1, Ordering::AcqRel) + 1;
+            eprintln!("[VoiceBind][ptt] Session ended -> generation={next_ptt_gen}; flushing unfinished buffers");
+            if let Some(eng) = engine.as_mut() {
+                eng.reset_stream();
+            }
+            sound_engine.reset_stream();
+            denoiser.reset();
+            sound_claimed_until = None;
+            speech_sound_suppress_until = None;
+        }
+        prev_triggers_allowed = triggers_allowed;
+        let current_ptt_gen = ptt_generation.load(Ordering::Acquire);
 
         if is_listening {
             let stream_err = active_capture
@@ -1113,6 +1165,7 @@ fn run_pipeline_loop(
                             &ctx.phase2_active,
                             &ctx.sound_thresholds,
                             triggers_allowed,
+                            true,
                         );
                         if !hits.is_empty() {
                             let (accepted, p2_chg) = dispatch_sound_batch(
@@ -1161,6 +1214,8 @@ fn run_pipeline_loop(
                                             &ctx,
                                             &mut phase2,
                                             &ui_visible,
+                                            triggers_allowed,
+                                            current_ptt_gen,
                                             transcripts,
                                         );
                                         speech_matched_now = matched;
@@ -1197,8 +1252,8 @@ fn run_pipeline_loop(
                             .map_or(false, |until| Instant::now() < until);
                         let allow_emit = triggers_allowed
                             && !speech_matched_now
-                            && !speech_busy
                             && !speech_suppressed;
+                        let allow_long_emit = !speech_busy;
                         let hits = sound_engine.process_streaming(
                             frame,
                             ctx.all_binds_disabled,
@@ -1206,6 +1261,7 @@ fn run_pipeline_loop(
                             &ctx.phase2_active,
                             &ctx.sound_thresholds,
                             allow_emit,
+                            allow_long_emit,
                         );
                         if !hits.is_empty() {
                             let (any_accepted, p2_chg) = dispatch_sound_batch(
@@ -1298,6 +1354,8 @@ fn run_pipeline_loop(
                                     &ctx,
                                     &mut phase2,
                                     &ui_visible,
+                                    triggers_allowed,
+                                    current_ptt_gen,
                                     transcripts,
                                 );
                                 if p2_chg {
@@ -1351,6 +1409,7 @@ fn run_pipeline_loop(
                 } else if settings.stt_mode == SttMode::Local {
                     match settings.local_engine {
                         LocalEngineId::Kws => "Fast Words (KWS)".to_string(),
+                        LocalEngineId::Tone => "T-one (RU Streaming · 8 kHz)".to_string(),
                         LocalEngineId::GigaamParakeet => "Accurate (GigaAM / Parakeet)".to_string(),
                         LocalEngineId::Whisper => "Whisper Base".to_string(),
                     }
@@ -1379,9 +1438,26 @@ fn run_pipeline_loop(
             }
         }
 
-        // 4. Short wait only when ring buffer is empty (<= 2 ms wakeup while listening, 0% spin).
+        // 4. Event-driven wait when ring buffer is empty: wake immediately on cpal callback,
+        // control command, stream error/stop, or 25 ms safety timeout (Phase 2 / cloud flush / diagnostics).
         if is_listening && drained == 0 {
-            if let Ok(cmd) = cmd_rx.recv_timeout(ACTIVE_POLL_TIMEOUT) {
+            if let Some((_, consumer)) = active_capture.as_ref() {
+                select! {
+                    recv(consumer.wake_rx()) -> _ => {}
+                    recv(cmd_rx) -> res => {
+                        match res {
+                            Ok(cmd) => deferred_cmd = Some(cmd),
+                            Err(_) => {
+                                key_executor.cancel_all();
+                                drop(active_capture.take());
+                                drop(engine.take());
+                                break;
+                            }
+                        }
+                    }
+                    default(IDLE_POLL_TIMEOUT) => {}
+                }
+            } else if let Ok(cmd) = cmd_rx.recv_timeout(IDLE_POLL_TIMEOUT) {
                 deferred_cmd = Some(cmd);
             }
         }
@@ -1400,6 +1476,8 @@ fn handle_transcripts(
     ctx: &RecognitionContext,
     phase2: &mut Phase2Tracker,
     ui_visible: &AtomicBool,
+    triggers_allowed: bool,
+    current_ptt_gen: u64,
     transcripts: Vec<SttTranscript>,
 ) -> (bool, bool) {
     let engine_name = eng.name();
@@ -1409,9 +1487,36 @@ fn handle_transcripts(
     let mut deferred_partials: Vec<SpeechPartialEvent> = Vec::new();
     let mut deferred_key_events: Vec<KeyTriggeredEvent> = Vec::new();
     let mut deferred_phase2: Vec<Phase2StateEvent> = Vec::new();
+    let mut deferred_latency_logs: Vec<(&'static str, String, u64, u64, u64)> = Vec::new();
 
     // Hot path first: match and enqueue ALL keypresses/macros before any IPC or stderr I/O.
     for tr in transcripts {
+        if !triggers_allowed {
+            eprintln!(
+                "[VoiceBind][ptt] Dropped transcript \"{}\" because PTT is inactive",
+                tr.text
+            );
+            continue;
+        }
+        if let Some(tr_gen) = tr.ptt_gen {
+            if tr_gen != current_ptt_gen {
+                eprintln!(
+                    "[VoiceBind][ptt] Dropped stale transcript \"{}\" (gen {tr_gen} != {current_ptt_gen})",
+                    tr.text
+                );
+                continue;
+            }
+        }
+        if let Some(sent_at) = tr.sent_at {
+            let elapsed_ms = sent_at.elapsed().as_millis() as u64;
+            if is_cloud_response_expired(elapsed_ms, CLOUD_RESPONSE_TTL_MS) {
+                eprintln!(
+                    "[VoiceBind][cloud] Dropped expired transcript \"{}\" before dispatch ({elapsed_ms} ms > {CLOUD_RESPONSE_TTL_MS} ms TTL)",
+                    tr.text
+                );
+                continue;
+            }
+        }
         let has_text = !tr.text.trim().is_empty();
         if has_text && visible {
             deferred_partials.push(SpeechPartialEvent {
@@ -1422,85 +1527,112 @@ fn handle_transcripts(
                 utterance_ms: tr.utterance_ms,
             });
         }
+        if has_text {
+            if let (Some(wait_ms), Some(infer_ms)) = (tr.wait_ms, tr.infer_ms) {
+                deferred_latency_logs.push((
+                    engine_name,
+                    tr.text.clone(),
+                    wait_ms,
+                    infer_ms,
+                    tr.latency_ms,
+                ));
+            }
+        }
 
         if has_text && !ctx.all_binds_disabled {
-            if let Some(outcome) = matcher.match_text_with_span(
+            let (outcomes, max_end_word) = matcher.match_all_text_with_span_and_end(
                 &tr.text,
                 settings,
                 &ctx.enabled_folders,
                 &ctx.phase2_active,
                 tr.span,
-            ) {
-                let (matched, is_dup_by_cd) = match outcome {
-                    MatchOutcome::Accepted(m) => (m, false),
-                    MatchOutcome::Duplicate(m) => (m, true),
-                };
+            );
+            if !outcomes.is_empty() {
                 any_speech_matched = true;
+                if max_end_word > 0 {
+                    eng.advance_consumed_words(max_end_word);
+                }
+                // Evaluate global speech guard ONCE per transcript so multiple distinct commands
+                // in the same phrase (e.g. «прыжок перезарядка») never block one another.
                 let speech_guard_ms = settings.cooldown_ms.min(GLOBAL_SPEECH_GUARD_MS);
                 let within_global = tr.span.is_none()
                     && speech_guard_ms > 0
                     && last_any_trigger_time
                         .map_or(false, |t| t.elapsed() < Duration::from_millis(speech_guard_ms));
-                let is_duplicate = is_dup_by_cd || within_global;
-                let event_key = if is_duplicate {
-                    match matched.action_type {
-                        ActionType::Key => matched.key.clone(),
-                        ActionType::Macro => {
-                            format_macro_label(matched.macro_steps.as_deref().unwrap_or(&[]))
-                        }
-                        ActionType::Launch => {
-                            format_launch_label(matched.launch_target.as_deref().unwrap_or(""))
-                        }
-                    }
-                } else {
-                    let key_label = match matched.action_type {
-                        ActionType::Key => {
-                            let hold_ms = matched.hold_duration_ms.unwrap_or(settings.key_hold_ms);
-                            let _ = key_executor.trigger(&matched.key, hold_ms);
-                            matched.key.clone()
-                        }
-                        ActionType::Macro => {
-                            let steps = matched.macro_steps.clone().unwrap_or_default();
-                            let label = format_macro_label(&steps);
-                            let _ = key_executor.trigger_macro(steps);
-                            label
-                        }
-                        ActionType::Launch => {
-                            let target = matched.launch_target.clone().unwrap_or_default();
-                            let label = format_launch_label(&target);
-                            launch_target_async(target);
-                            label
-                        }
+                let mut accepted_in_transcript = false;
+
+                for outcome in outcomes {
+                    let (matched, is_dup_by_cd) = match outcome {
+                        MatchOutcome::Accepted(m) => (m, false),
+                        MatchOutcome::Duplicate(m) => (m, true),
                     };
-                    if matched.triggers_phase2 {
-                        if let Some(folder) = folders.iter().find(|f| f.id == matched.folder_id) {
-                            deferred_phase2.push(phase2.trigger_event(folder));
-                            phase2_changed = true;
+                    let is_duplicate = is_dup_by_cd || within_global;
+                    let event_key = if is_duplicate {
+                        match matched.action_type {
+                            ActionType::Key => matched.key.clone(),
+                            ActionType::Macro => {
+                                format_macro_label(matched.macro_steps.as_deref().unwrap_or(&[]))
+                            }
+                            ActionType::Launch => {
+                                format_launch_label(matched.launch_target.as_deref().unwrap_or(""))
+                            }
                         }
+                    } else {
+                        accepted_in_transcript = true;
+                        let key_label = match matched.action_type {
+                            ActionType::Key => {
+                                let hold_ms =
+                                    matched.hold_duration_ms.unwrap_or(settings.key_hold_ms);
+                                let _ = key_executor.trigger(&matched.key, hold_ms);
+                                matched.key.clone()
+                            }
+                            ActionType::Macro => {
+                                let steps = matched.macro_steps.clone().unwrap_or_default();
+                                let label = format_macro_label(&steps);
+                                let _ = key_executor.trigger_macro(steps);
+                                label
+                            }
+                            ActionType::Launch => {
+                                let target = matched.launch_target.clone().unwrap_or_default();
+                                let label = format_launch_label(&target);
+                                launch_target_async(target);
+                                label
+                            }
+                        };
+                        if matched.triggers_phase2 {
+                            if let Some(folder) = folders.iter().find(|f| f.id == matched.folder_id)
+                            {
+                                deferred_phase2.push(phase2.trigger_event(folder));
+                                phase2_changed = true;
+                            }
+                        }
+                        key_label
+                    };
+                    if visible {
+                        let ts = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        deferred_key_events.push(KeyTriggeredEvent {
+                            bind_id: matched.bind_id,
+                            trigger_kind: TriggerType::Speech,
+                            action_type: matched.action_type,
+                            launch_target: matched.launch_target,
+                            phrase: matched.phrase,
+                            matched_text: tr.text.clone(),
+                            key: event_key,
+                            score: matched.score,
+                            latency_ms: tr.latency_ms,
+                            utterance_ms: tr.utterance_ms,
+                            engine: engine_name.to_string(),
+                            status: if is_duplicate { "DUPLICATE" } else { "ACCEPTED" },
+                            timestamp_ms: ts,
+                        });
                     }
+                }
+
+                if accepted_in_transcript {
                     *last_any_trigger_time = Some(Instant::now());
-                    key_label
-                };
-                if visible {
-                    let ts = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-                    deferred_key_events.push(KeyTriggeredEvent {
-                        bind_id: matched.bind_id,
-                        trigger_kind: TriggerType::Speech,
-                        action_type: matched.action_type,
-                        launch_target: matched.launch_target,
-                        phrase: matched.phrase,
-                        matched_text: tr.text.clone(),
-                        key: event_key,
-                        score: matched.score,
-                        latency_ms: tr.latency_ms,
-                        utterance_ms: tr.utterance_ms,
-                        engine: engine_name.to_string(),
-                        status: if is_duplicate { "DUPLICATE" } else { "ACCEPTED" },
-                        timestamp_ms: ts,
-                    });
                 }
                 if tr.should_reset_on_match {
                     eng.reset_stream();
@@ -1518,6 +1650,11 @@ fn handle_transcripts(
     }
     for ev in deferred_key_events {
         let _ = app.emit("key_triggered", ev);
+    }
+    for (eng_lbl, text, wait_ms, infer_ms, total_ms) in deferred_latency_logs {
+        eprintln!(
+            "[VoiceBind][latency] {eng_lbl} \"{text}\" wait={wait_ms}ms infer={infer_ms}ms total={total_ms}ms"
+        );
     }
 
     (any_speech_matched, phase2_changed)
@@ -1614,6 +1751,7 @@ fn dispatch_sound_batch(
 fn default_local_engine_label(engine: LocalEngineId, lang: Language) -> &'static str {
     match engine {
         LocalEngineId::Kws => "Sherpa KWS",
+        LocalEngineId::Tone => "T-one RU",
         LocalEngineId::GigaamParakeet => match lang {
             Language::Ru => "GigaAM v2",
             Language::En => "Parakeet TDT",
@@ -1677,6 +1815,11 @@ fn build_local_engine(
             settings,
             binds,
         )?)),
+        LocalEngineId::Tone => Ok(Box::new(LocalToneEngine::new(
+            app_data_dir,
+            model_roots,
+            settings,
+        )?)),
         LocalEngineId::GigaamParakeet | LocalEngineId::Whisper => {
             Ok(Box::new(LocalVadOfflineEngine::new(
                 app_data_dir,
@@ -1710,6 +1853,11 @@ struct LocalKwsEngine {
     pre_roll: VecDeque<Vec<f32>>,
     hangover_chunks: usize,
     speech_started_at: Option<Instant>,
+    has_active_speech: bool,
+    silence_samples: usize,
+    flushed: bool,
+    last_active_at: Option<Instant>,
+    last_active_end_sample: u64,
     total_samples_fed: u64,
     span_start_sample: u64,
 }
@@ -1755,6 +1903,11 @@ impl LocalKwsEngine {
             pre_roll: VecDeque::with_capacity(2),
             hangover_chunks: 0,
             speech_started_at: None,
+            has_active_speech: false,
+            silence_samples: 0,
+            flushed: false,
+            last_active_at: None,
+            last_active_end_sample: 0,
             total_samples_fed: 0,
             span_start_sample: 0,
         })
@@ -1813,10 +1966,20 @@ impl SttEngine for LocalKwsEngine {
         // never lose soft word onsets or wait for pauses between words.
         let chunk_start = self.total_samples_fed;
         self.total_samples_fed = self.total_samples_fed.saturating_add(samples_16k.len() as u64);
-        if above_gate && self.speech_started_at.is_none() {
-            self.speech_started_at = Some(captured_at);
-            self.span_start_sample = chunk_start;
+        if above_gate {
+            if !self.has_active_speech {
+                self.speech_started_at = Some(captured_at);
+                self.span_start_sample = chunk_start;
+            }
+            self.has_active_speech = true;
+            self.silence_samples = 0;
+            self.flushed = false;
+            self.last_active_at = Some(captured_at);
+            self.last_active_end_sample = self.total_samples_fed;
+        } else if self.has_active_speech && !self.flushed {
+            self.silence_samples = self.silence_samples.saturating_add(samples_16k.len());
         }
+
         if let Some((spotter, stream)) = self.spotter.as_ref() {
             let t0 = Instant::now();
             stream.accept_waveform(16000, samples_16k);
@@ -1827,7 +1990,15 @@ impl SttEngine for LocalKwsEngine {
             if let Some(res) = spotter.get_result(stream) {
                 let clean = clean_kws_keyword(&res.keyword);
                 if !clean.is_empty() {
-                    let latency_ms = t0.elapsed().as_millis() as u64;
+                    let infer_ms = t0.elapsed().as_millis() as u64;
+                    let wait_ms = self
+                        .last_active_at
+                        .map(|t| t0.saturating_duration_since(t).as_millis() as u64)
+                        .unwrap_or(0);
+                    let total_ms = self
+                        .last_active_at
+                        .map(|t| t.elapsed().as_millis() as u64)
+                        .unwrap_or(infer_ms);
                     let utterance_ms = self
                         .speech_started_at
                         .map(|t| t.elapsed().as_millis() as u64);
@@ -1836,19 +2007,94 @@ impl SttEngine for LocalKwsEngine {
                     // Reset only the KWS beam hypothesis (NOT the shared audio ring buffer).
                     spotter.reset(stream);
                     self.speech_started_at = None;
+                    self.has_active_speech = false;
+                    self.silence_samples = 0;
+                    self.flushed = false;
+                    self.last_active_at = None;
                     self.hangover_chunks = 0;
                     self.pre_roll.clear();
                     self.span_start_sample = end_sample;
+                    self.last_active_end_sample = end_sample;
                     return Ok(vec![SttTranscript {
                         text: clean,
                         is_final: true,
-                        latency_ms,
+                        latency_ms: total_ms,
                         utterance_ms,
                         should_reset_on_match: false,
                         span: Some((start_sample, end_sample)),
+                        ptt_gen: None,
+                        sent_at: None,
+                        wait_ms: Some(wait_ms),
+                        infer_ms: Some(infer_ms),
                     }]);
                 }
             }
+
+            // One-shot silence flush: once silence reaches KWS_SILENCE_FLUSH_MS (120 ms) after
+            // active speech, push 0.8 s (12,800 zero samples) once to force out final syllables.
+            if self.has_active_speech
+                && !self.flushed
+                && self.silence_samples >= KWS_SILENCE_FLUSH_SAMPLES
+            {
+                let t_flush = Instant::now();
+                let last_active = self.last_active_at.take();
+                let started_at = self.speech_started_at.take();
+                let start_sample = self.span_start_sample;
+                let end_sample = self
+                    .last_active_end_sample
+                    .max(start_sample.saturating_add(1))
+                    .min(self.total_samples_fed);
+
+                stream.accept_waveform(16000, &KWS_TAIL_ZEROS);
+                while spotter.is_ready(stream) {
+                    spotter.decode(stream);
+                }
+                let flushed_text = spotter
+                    .get_result(stream)
+                    .map(|r| clean_kws_keyword(&r.keyword))
+                    .unwrap_or_default();
+
+                spotter.reset(stream);
+                self.has_active_speech = false;
+                self.silence_samples = 0;
+                self.flushed = true;
+                self.hangover_chunks = 0;
+                self.pre_roll.clear();
+                self.span_start_sample = self.total_samples_fed;
+                self.last_active_end_sample = self.total_samples_fed;
+
+                if !flushed_text.is_empty() {
+                    let infer_ms = t_flush.elapsed().as_millis() as u64;
+                    let wait_ms = last_active
+                        .map(|t| t_flush.saturating_duration_since(t).as_millis() as u64)
+                        .unwrap_or(0);
+                    let total_ms = last_active
+                        .map(|t| t.elapsed().as_millis() as u64)
+                        .unwrap_or(infer_ms);
+                    let utterance_ms = started_at.map(|t| t.elapsed().as_millis() as u64);
+                    return Ok(vec![SttTranscript {
+                        text: flushed_text,
+                        is_final: true,
+                        latency_ms: total_ms,
+                        utterance_ms,
+                        should_reset_on_match: false,
+                        span: Some((start_sample, end_sample)),
+                        ptt_gen: None,
+                        sent_at: None,
+                        wait_ms: Some(wait_ms),
+                        infer_ms: Some(infer_ms),
+                    }]);
+                }
+            }
+        } else if self.has_active_speech
+            && !self.flushed
+            && self.silence_samples >= KWS_SILENCE_FLUSH_SAMPLES
+        {
+            self.has_active_speech = false;
+            self.silence_samples = 0;
+            self.flushed = true;
+            self.last_active_at = None;
+            self.speech_started_at = None;
         }
 
         Ok(Vec::new())
@@ -1859,6 +2105,11 @@ impl SttEngine for LocalKwsEngine {
             spotter.reset(stream);
         }
         self.speech_started_at = None;
+        self.has_active_speech = false;
+        self.silence_samples = 0;
+        self.flushed = false;
+        self.last_active_at = None;
+        self.last_active_end_sample = self.total_samples_fed;
         self.hangover_chunks = 0;
         self.pre_roll.clear();
     }
@@ -1886,6 +2137,11 @@ impl SttEngine for LocalKwsEngine {
             Some((ks, stream))
         };
         self.speech_started_at = None;
+        self.has_active_speech = false;
+        self.silence_samples = 0;
+        self.flushed = false;
+        self.last_active_at = None;
+        self.last_active_end_sample = self.total_samples_fed;
         self.hangover_chunks = 0;
         Ok(())
     }
@@ -1959,11 +2215,284 @@ fn clean_kws_keyword(raw: &str) -> String {
 }
 
 // ============================================================================
+// 1b. Streaming T-one CTC Engine (Russian, 8 kHz, ~300 ms blocks)
+// ============================================================================
+
+struct LocalToneEngine {
+    recognizer: OnlineRecognizer,
+    stream: OnlineStream,
+    resampler: LinearResampler,
+    speech_started_at: Option<Instant>,
+    has_active_speech: bool,
+    silence_samples: usize,
+    flushed: bool,
+    last_active_at: Option<Instant>,
+    last_raw_text: String,
+    last_emitted_suffix: String,
+    consumed_word_prefix: usize,
+}
+
+impl LocalToneEngine {
+    fn new(
+        app_data_dir: &Path,
+        model_roots: &[PathBuf],
+        settings: &AppSettings,
+    ) -> Result<Self, String> {
+        let ui_en = settings.ui_language.as_deref() == Some("en");
+        let files = resolve_tone_files(app_data_dir, model_roots)
+            .ok_or_else(|| missing_model_msg(ui_en, "T-one", "RU", "fp32"))?;
+
+        let recognizer = Self::create_recognizer(&files, ui_en)?;
+        let resampler = LinearResampler::create(TARGET_SAMPLE_RATE as i32, TONE_SAMPLE_RATE)
+            .ok_or_else(|| {
+                if ui_en {
+                    "Failed to create 16 kHz -> 8 kHz resampler for T-one".to_string()
+                } else {
+                    "Не удалось создать ресемплер 16 кГц -> 8 кГц для T-one".to_string()
+                }
+            })?;
+        let stream = recognizer.create_stream();
+
+        Ok(Self {
+            recognizer,
+            stream,
+            resampler,
+            speech_started_at: None,
+            has_active_speech: false,
+            silence_samples: 0,
+            flushed: false,
+            last_active_at: None,
+            last_raw_text: String::new(),
+            last_emitted_suffix: String::new(),
+            consumed_word_prefix: 0,
+        })
+    }
+
+    fn create_recognizer(
+        files: &ResolvedSingleModelFiles,
+        ui_en: bool,
+    ) -> Result<OnlineRecognizer, String> {
+        let mut cfg = OnlineRecognizerConfig::default();
+        cfg.feat_config.sample_rate = TONE_SAMPLE_RATE;
+        cfg.model_config.t_one_ctc = OnlineToneCtcModelConfig {
+            model: Some(files.model.to_string_lossy().to_string()),
+        };
+        cfg.model_config.tokens = Some(files.tokens.to_string_lossy().to_string());
+        cfg.model_config.num_threads = 2;
+        cfg.model_config.provider = Some("cpu".to_string());
+        cfg.decoding_method = Some("greedy_search".to_string());
+        cfg.enable_endpoint = true;
+        cfg.rule1_min_trailing_silence = 1.2;
+        cfg.rule2_min_trailing_silence = 0.6;
+        cfg.rule3_min_utterance_length = 12.0;
+
+        let recognizer = OnlineRecognizer::create(&cfg).ok_or_else(|| {
+            if ui_en {
+                "Failed to initialize Sherpa-ONNX T-one (RU, 8 kHz)".to_string()
+            } else {
+                "Не удалось инициализировать Sherpa-ONNX T-one (RU, 8 кГц)".to_string()
+            }
+        })?;
+
+        // Warm up the ONNX session once so lazy allocations don't hitch on the first command.
+        let warm_stream = recognizer.create_stream();
+        let warm_pcm_8k = [0.0f32; 2_400]; // 300 ms at 8 kHz
+        warm_stream.accept_waveform(TONE_SAMPLE_RATE, &warm_pcm_8k);
+        while recognizer.is_ready(&warm_stream) {
+            recognizer.decode(&warm_stream);
+        }
+        eprintln!("[VoiceBind][onnx] Warmed up T-one RU (8kHz, provider=cpu, num_threads=2)");
+
+        Ok(recognizer)
+    }
+
+    fn reset_utterance_state(&mut self) {
+        self.recognizer.reset(&self.stream);
+        self.resampler.reset();
+        self.speech_started_at = None;
+        self.has_active_speech = false;
+        self.silence_samples = 0;
+        self.flushed = true;
+        self.last_active_at = None;
+        self.last_raw_text.clear();
+        self.last_emitted_suffix.clear();
+        self.consumed_word_prefix = 0;
+    }
+}
+
+pub(crate) fn unconsumed_suffix_from(norm_text: &str, consumed_words: usize) -> (String, usize) {
+    let words: Vec<&str> = norm_text.split_whitespace().collect();
+    if words.len() < consumed_words {
+        // Guard against CTC text shrinking inside the same utterance.
+        return (String::new(), words.len());
+    }
+    let suffix = words[consumed_words..].join(" ");
+    (suffix, consumed_words)
+}
+
+impl SttEngine for LocalToneEngine {
+    fn name(&self) -> &'static str {
+        "T-one RU"
+    }
+
+    fn process_chunk(
+        &mut self,
+        samples_16k: &[f32],
+        above_gate: bool,
+        captured_at: Instant,
+    ) -> Result<Vec<SttTranscript>, String> {
+        if samples_16k.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        if above_gate {
+            if !self.has_active_speech {
+                self.speech_started_at = Some(captured_at);
+            }
+            self.has_active_speech = true;
+            self.silence_samples = 0;
+            self.flushed = false;
+            self.last_active_at = Some(captured_at);
+        } else if self.has_active_speech && !self.flushed {
+            self.silence_samples = self.silence_samples.saturating_add(samples_16k.len());
+        }
+
+        let mut out = Vec::new();
+        let t0 = Instant::now();
+        let pcm_8k = self.resampler.resample(samples_16k, false);
+        if !pcm_8k.is_empty() {
+            self.stream.accept_waveform(TONE_SAMPLE_RATE, &pcm_8k);
+        }
+        while self.recognizer.is_ready(&self.stream) {
+            self.recognizer.decode(&self.stream);
+        }
+
+        let raw_text = self
+            .recognizer
+            .get_result(&self.stream)
+            .map(|r| clean_offline_transcript(&r.text))
+            .unwrap_or_default();
+        if !raw_text.is_empty() && raw_text != self.last_raw_text {
+            let norm = normalize_text(&raw_text);
+            let (suffix, next_consumed) = unconsumed_suffix_from(&norm, self.consumed_word_prefix);
+            self.consumed_word_prefix = next_consumed;
+            self.last_raw_text = raw_text;
+            if !suffix.is_empty() && suffix != self.last_emitted_suffix {
+                let infer_ms = t0.elapsed().as_millis() as u64;
+                let wait_ms = self
+                    .last_active_at
+                    .map(|t| t0.saturating_duration_since(t).as_millis() as u64)
+                    .unwrap_or(0);
+                let total_ms = self
+                    .last_active_at
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(infer_ms);
+                let utterance_ms = self
+                    .speech_started_at
+                    .map(|t| t.elapsed().as_millis() as u64);
+                self.last_emitted_suffix = suffix.clone();
+                out.push(SttTranscript {
+                    text: suffix,
+                    is_final: false,
+                    latency_ms: total_ms,
+                    utterance_ms,
+                    should_reset_on_match: false,
+                    span: None,
+                    ptt_gen: None,
+                    sent_at: None,
+                    wait_ms: Some(wait_ms),
+                    infer_ms: Some(infer_ms),
+                });
+            }
+        }
+
+        let endpoint = self.recognizer.is_endpoint(&self.stream);
+        let silence_flush = self.has_active_speech
+            && !self.flushed
+            && self.silence_samples >= TONE_SILENCE_FLUSH_SAMPLES;
+
+        if endpoint || silence_flush {
+            let t_flush = Instant::now();
+            let last_active = self.last_active_at;
+            let started_at = self.speech_started_at;
+            let tail_res = self.resampler.resample(&[], true);
+            if !tail_res.is_empty() {
+                self.stream.accept_waveform(TONE_SAMPLE_RATE, &tail_res);
+            }
+            self.stream
+                .accept_waveform(TONE_SAMPLE_RATE, &TONE_TAIL_ZEROS_8K);
+            self.stream.input_finished();
+            while self.recognizer.is_ready(&self.stream) {
+                self.recognizer.decode(&self.stream);
+            }
+
+            let final_text = self
+                .recognizer
+                .get_result(&self.stream)
+                .map(|r| clean_offline_transcript(&r.text))
+                .unwrap_or_default();
+            if !final_text.is_empty() {
+                let norm = normalize_text(&final_text);
+                let (suffix, next_consumed) =
+                    unconsumed_suffix_from(&norm, self.consumed_word_prefix);
+                self.consumed_word_prefix = next_consumed;
+                if !suffix.is_empty() && suffix != self.last_emitted_suffix {
+                    let infer_ms = t_flush.elapsed().as_millis() as u64;
+                    let wait_ms = last_active
+                        .map(|t| t_flush.saturating_duration_since(t).as_millis() as u64)
+                        .unwrap_or(0);
+                    let total_ms = last_active
+                        .map(|t| t.elapsed().as_millis() as u64)
+                        .unwrap_or(infer_ms);
+                    let utterance_ms = started_at.map(|t| t.elapsed().as_millis() as u64);
+                    out.push(SttTranscript {
+                        text: suffix,
+                        is_final: true,
+                        latency_ms: total_ms,
+                        utterance_ms,
+                        should_reset_on_match: false,
+                        span: None,
+                        ptt_gen: None,
+                        sent_at: None,
+                        wait_ms: Some(wait_ms),
+                        infer_ms: Some(infer_ms),
+                    });
+                }
+            }
+
+            self.reset_utterance_state();
+        }
+
+        Ok(out)
+    }
+
+    fn reset_stream(&mut self) {
+        self.reset_utterance_state();
+    }
+
+    fn update_config(
+        &mut self,
+        _settings: &AppSettings,
+        _binds: &[BindEntry],
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn is_speech_active(&self) -> bool {
+        self.has_active_speech
+    }
+
+    fn advance_consumed_words(&mut self, count: usize) {
+        self.consumed_word_prefix = self.consumed_word_prefix.saturating_add(count);
+        self.last_emitted_suffix.clear();
+    }
+}
+
+// ============================================================================
 // 2. Shared Silero VAD + OfflineRecognizer (GigaAM v2 / Parakeet / Whisper)
 // ============================================================================
 
 const VAD_WINDOW_SIZE: usize = 512;
-const VAD_HANGOVER_SAMPLES: usize = 16_000 * 550 / 1000; // 550 ms trailing silence (> min_silence_duration 280 ms)
 const VAD_PRE_ROLL_SAMPLES: usize = 16_000 * 180 / 1000; // 180 ms pre-roll
 
 struct LocalVadOfflineEngine {
@@ -1974,6 +2503,7 @@ struct LocalVadOfflineEngine {
     pending_pcm: Vec<f32>,
     pre_roll: VecDeque<f32>,
     hangover_samples: usize,
+    hangover_limit_samples: usize,
     speech_started_at: Option<Instant>,
 }
 
@@ -1996,11 +2526,15 @@ impl LocalVadOfflineEngine {
             }
         })?;
 
+        let min_silence_sec = settings.vad_min_silence_sec.clamp(0.08, 1.50);
+        // Trailing silence hangover stays 180 ms above Silero `min_silence_duration` so VAD closes naturally.
+        let hangover_limit_samples = ((min_silence_sec + 0.18) * 16_000.0) as usize;
+
         let mut vad_cfg = VadModelConfig::default();
         vad_cfg.silero_vad = SileroVadModelConfig {
             model: Some(vad_path.to_string_lossy().to_string()),
             threshold: 0.42,
-            min_silence_duration: 0.28,
+            min_silence_duration: min_silence_sec,
             min_speech_duration: 0.12,
             window_size: VAD_WINDOW_SIZE as i32,
             max_speech_duration: 8.0,
@@ -2027,6 +2561,7 @@ impl LocalVadOfflineEngine {
             pending_pcm: Vec::with_capacity(VAD_WINDOW_SIZE * 4),
             pre_roll: VecDeque::with_capacity(VAD_PRE_ROLL_SAMPLES),
             hangover_samples: 0,
+            hangover_limit_samples,
             speech_started_at: None,
         })
     }
@@ -2041,8 +2576,9 @@ impl LocalVadOfflineEngine {
         let mut cfg = OfflineRecognizerConfig::default();
         cfg.feat_config.sample_rate = 16000;
         cfg.feat_config.feature_dim = 80;
-        // Gaming CPU tuning: strictly 1 CPU thread so ONNX Runtime never contends with game threads.
-        cfg.model_config.num_threads = 1;
+        // Balanced gaming latency tuning: 2 ONNX CPU threads for faster offline decode
+        // while keeping Silero VAD at 1 thread.
+        cfg.model_config.num_threads = 2;
         cfg.model_config.provider = Some("cpu".to_string());
         cfg.decoding_method = Some("greedy_search".to_string());
 
@@ -2126,7 +2662,7 @@ impl LocalVadOfflineEngine {
         warmup_stream.accept_waveform(16000, &warmup_pcm);
         recognizer.decode(&warmup_stream);
         eprintln!(
-            "[VoiceBind][onnx] Warmed up {} (provider=cpu, num_threads=1)",
+            "[VoiceBind][onnx] Warmed up {} (provider=cpu, num_threads=2)",
             default_local_engine_label(settings.local_engine, settings.language)
         );
 
@@ -2165,7 +2701,7 @@ impl SttEngine for LocalVadOfflineEngine {
                 }
                 self.speech_started_at = Some(captured_at);
             }
-            self.hangover_samples = VAD_HANGOVER_SAMPLES;
+            self.hangover_samples = self.hangover_limit_samples;
             self.pending_pcm.extend_from_slice(samples_16k);
             self.feed_vad_windows();
         } else if self.hangover_samples > 0 {
@@ -2209,6 +2745,10 @@ impl SttEngine for LocalVadOfflineEngine {
                                 utterance_ms: Some(seg_ms),
                                 should_reset_on_match: false,
                                 span: None,
+                                ptt_gen: None,
+                                sent_at: None,
+                                wait_ms: None,
+                                infer_ms: Some(latency_ms),
                             });
                         }
                     }
@@ -2528,9 +3068,7 @@ impl BindMatcher {
         self.match_text_with_span(raw_text, settings, enabled_folders, phase2_active, None)
     }
 
-    /// Interval-aware match: when `span = Some((start_sample, end_sample))` is provided
-    /// (from streaming Fast Words / KWS), repeated identical words (e.g. «бласт бласт»)
-    /// are accepted immediately whenever their sample intervals do not overlap.
+    /// Interval-aware single-match helper delegating to `match_all_text_with_span`.
     pub fn match_text_with_span(
         &mut self,
         raw_text: &str,
@@ -2539,23 +3077,83 @@ impl BindMatcher {
         phase2_active: &HashSet<String>,
         span: Option<(u64, u64)>,
     ) -> Option<MatchOutcome> {
+        let outcomes = self.match_all_text_with_span(
+            raw_text,
+            settings,
+            enabled_folders,
+            phase2_active,
+            span,
+        );
+        let mut first_dup = None;
+        for outcome in outcomes {
+            match outcome {
+                MatchOutcome::Accepted(m) => return Some(MatchOutcome::Accepted(m)),
+                MatchOutcome::Duplicate(m) => {
+                    if first_dup.is_none() {
+                        first_dup = Some(MatchOutcome::Duplicate(m));
+                    }
+                }
+            }
+        }
+        first_dup
+    }
+
+    /// Finds ALL non-overlapping bind matches in a transcript (e.g. «прыжок перезарядка»),
+    /// preferring longer phrases on overlap, then higher score, sorted left-to-right.
+    /// Enforces per-bind cooldowns and sample-span overlap checks independently.
+    pub fn match_all_text_with_span(
+        &mut self,
+        raw_text: &str,
+        settings: &AppSettings,
+        enabled_folders: &HashSet<String>,
+        phase2_active: &HashSet<String>,
+        span: Option<(u64, u64)>,
+    ) -> Vec<MatchOutcome> {
+        self.match_all_text_with_span_and_end(
+            raw_text,
+            settings,
+            enabled_folders,
+            phase2_active,
+            span,
+        )
+        .0
+    }
+
+    /// Same as `match_all_text_with_span`, also returning the exclusive max word index consumed
+    /// across matched binds so streaming partial engines (T-one) can advance their prefix cleanly.
+    pub fn match_all_text_with_span_and_end(
+        &mut self,
+        raw_text: &str,
+        settings: &AppSettings,
+        enabled_folders: &HashSet<String>,
+        phase2_active: &HashSet<String>,
+        span: Option<(u64, u64)>,
+    ) -> (Vec<MatchOutcome>, usize) {
         if settings.all_binds_disabled {
-            return None;
+            return (Vec::new(), 0);
         }
         let norm_text = normalize_text(raw_text);
         if norm_text.is_empty() {
-            return None;
+            return (Vec::new(), 0);
         }
         let words: Vec<&str> = norm_text.split_whitespace().collect();
         if words.is_empty() {
-            return None;
+            return (Vec::new(), 0);
+        }
+
+        struct MatchCandidate {
+            start_word: usize,
+            end_word: usize,
+            phrase_chars: usize,
+            on_cooldown: bool,
+            matched: BindMatch,
         }
 
         let multilingual_active =
             settings.stt_mode == SttMode::Local && settings.local_engine.is_multilingual();
         let now = Instant::now();
         let global_threshold = settings.fuzzy_threshold as f64;
-        let mut best: Option<(BindMatch, usize, bool)> = None;
+        let mut candidates: Vec<MatchCandidate> = Vec::new();
 
         for bind in &self.compiled {
             if !enabled_folders.contains(&bind.folder_id) {
@@ -2578,12 +3176,11 @@ impl BindMatcher {
                     .last_accepted_spans
                     .get(&bind.bind_id)
                     .map_or(false, |&(ps, pe)| s < pe && ps < e);
-                let launch_cd = bind.action_type == ActionType::Launch
-                    && self
-                        .cooldowns
-                        .get(&bind.bind_id)
-                        .map_or(false, |&until| now < until);
-                overlaps_prev || launch_cd
+                let wall_cd = self
+                    .cooldowns
+                    .get(&bind.bind_id)
+                    .map_or(false, |&until| now < until);
+                overlaps_prev || wall_cd
             } else {
                 self.cooldowns
                     .get(&bind.bind_id)
@@ -2600,44 +3197,28 @@ impl BindMatcher {
             };
 
             for (orig_phrase, norm_phrase, wc) in active_phrases {
-                if *wc == 0 {
+                if *wc == 0 || words.len() < *wc {
                     continue;
                 }
-                let mut best_phrase_score = 0.0f64;
-
-                if norm_text == *norm_phrase
-                    || contains_whole_phrase(&words, norm_phrase, *wc)
-                {
-                    best_phrase_score = 1.0;
-                } else if words.len() >= *wc {
-                    for start in (0..=words.len() - *wc).rev() {
-                        let window = words[start..start + *wc].join(" ");
-                        let sim = normalized_levenshtein(&window, norm_phrase);
-                        if sim > best_phrase_score {
-                            best_phrase_score = sim;
-                        }
-                        if best_phrase_score >= 0.999 {
-                            break;
-                        }
-                    }
-                } else if *wc == 1 && words.len() == 1 {
-                    best_phrase_score = normalized_levenshtein(words[0], norm_phrase);
-                }
-
-                if best_phrase_score >= threshold {
-                    let replace = match &best {
-                        None => true,
-                        Some((prev, prev_len, prev_cd)) => {
-                            (!on_cooldown && *prev_cd)
-                                || (on_cooldown == *prev_cd
-                                    && (best_phrase_score > prev.score + 1e-6
-                                        || ((best_phrase_score - prev.score).abs() < 1e-6
-                                            && norm_phrase.chars().count() > *prev_len)))
-                        }
+                let phrase_chars = norm_phrase.chars().count();
+                for start in 0..=words.len() - *wc {
+                    let window = &words[start..start + *wc];
+                    let sim = if window_equals_phrase(window, norm_phrase) {
+                        1.0
+                    } else if *wc == 1 {
+                        normalized_levenshtein(window[0], norm_phrase)
+                    } else {
+                        let joined = window.join(" ");
+                        normalized_levenshtein(&joined, norm_phrase)
                     };
-                    if replace {
-                        best = Some((
-                            BindMatch {
+
+                    if sim >= threshold {
+                        candidates.push(MatchCandidate {
+                            start_word: start,
+                            end_word: start + *wc,
+                            phrase_chars,
+                            on_cooldown,
+                            matched: BindMatch {
                                 bind_id: bind.bind_id.clone(),
                                 folder_id: bind.folder_id.clone(),
                                 triggers_phase2: bind.triggers_phase2,
@@ -2647,58 +3228,100 @@ impl BindMatcher {
                                 phrase: orig_phrase.clone(),
                                 key: bind.key.clone(),
                                 hold_duration_ms: bind.hold_duration_ms,
-                                score: best_phrase_score,
+                                score: sim,
                             },
-                            norm_phrase.chars().count(),
-                            on_cooldown,
-                        ));
+                        });
                     }
                 }
             }
         }
 
-        if let Some((matched, _, on_cooldown)) = best {
-            if on_cooldown {
-                return Some(MatchOutcome::Duplicate(matched));
+        if candidates.is_empty() {
+            return (Vec::new(), 0);
+        }
+
+        // Prefer longer multi-word spans on overlap, then higher similarity, then longer char count,
+        // then non-cooldown binds, then earlier position.
+        candidates.sort_by(|a, b| {
+            let span_a = a.end_word - a.start_word;
+            let span_b = b.end_word - b.start_word;
+            span_b
+                .cmp(&span_a)
+                .then_with(|| {
+                    b.matched
+                        .score
+                        .partial_cmp(&a.matched.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| b.phrase_chars.cmp(&a.phrase_chars))
+                .then_with(|| (!b.on_cooldown).cmp(&(!a.on_cooldown)))
+                .then_with(|| a.start_word.cmp(&b.start_word))
+        });
+
+        let mut occupied = vec![false; words.len()];
+        let mut selected: Vec<MatchCandidate> = Vec::new();
+        for cand in candidates {
+            if occupied[cand.start_word..cand.end_word]
+                .iter()
+                .any(|&used| used)
+            {
+                continue;
+            }
+            for slot in &mut occupied[cand.start_word..cand.end_word] {
+                *slot = true;
+            }
+            selected.push(cand);
+        }
+
+        // Execute commands strictly left-to-right in spoken order.
+        selected.sort_by_key(|c| c.start_word);
+        let max_end_word = selected.iter().map(|c| c.end_word).max().unwrap_or(0);
+
+        let mut outcomes = Vec::with_capacity(selected.len());
+        for cand in selected {
+            let active_cd = cand.on_cooldown
+                || self
+                    .cooldowns
+                    .get(&cand.matched.bind_id)
+                    .map_or(false, |&until| now < until);
+            if active_cd {
+                outcomes.push(MatchOutcome::Duplicate(cand.matched));
+                continue;
             }
             let base_cd = self
                 .compiled
                 .iter()
-                .find(|b| b.bind_id == matched.bind_id)
+                .find(|b| b.bind_id == cand.matched.bind_id)
                 .and_then(|b| b.cooldown_ms)
                 .unwrap_or(settings.cooldown_ms);
-            let cooldown_ms = if matched.action_type == ActionType::Launch {
+            let cooldown_ms = if cand.matched.action_type == ActionType::Launch {
                 base_cd.max(MIN_LAUNCH_COOLDOWN_MS)
             } else {
                 base_cd
             };
             self.cooldowns.insert(
-                matched.bind_id.clone(),
+                cand.matched.bind_id.clone(),
                 now + Duration::from_millis(cooldown_ms),
             );
             if let Some(sp) = span {
-                self.last_accepted_spans.insert(matched.bind_id.clone(), sp);
+                self.last_accepted_spans
+                    .insert(cand.matched.bind_id.clone(), sp);
             }
-            Some(MatchOutcome::Accepted(matched))
-        } else {
-            None
+            outcomes.push(MatchOutcome::Accepted(cand.matched));
         }
+
+        (outcomes, max_end_word)
     }
 }
 
-fn contains_whole_phrase(words: &[&str], norm_phrase: &str, wc: usize) -> bool {
-    if words.len() < wc {
-        return false;
-    }
-    if wc == 1 {
-        return words.iter().any(|&w| w == norm_phrase);
-    }
-    for window in words.windows(wc) {
-        if window.join(" ") == norm_phrase {
-            return true;
+fn window_equals_phrase(window: &[&str], norm_phrase: &str) -> bool {
+    let mut phrase_words = norm_phrase.split_whitespace();
+    for &w in window {
+        if phrase_words.next() != Some(w) {
+            return false;
         }
     }
-    false
+    phrase_words.next().is_none()
 }
 
 pub fn normalize_text(input: &str) -> String {
@@ -3081,7 +3704,8 @@ mod tests {
 
     #[test]
     fn bind_matcher_allows_non_overlapping_repeated_words_and_blocks_overlaps() {
-        let settings = AppSettings::default();
+        let mut settings = AppSettings::default();
+        settings.cooldown_ms = 0;
         let binds = vec![BindEntry {
             id: "blast".into(),
             trigger_type: TriggerType::Speech,
@@ -3106,21 +3730,143 @@ mod tests {
         let p2: HashSet<String> = HashSet::new();
         let mut matcher = BindMatcher::new(&binds);
 
-        // First "бласт" at samples 0..4800 -> ACCEPTED
+        // With cooldown_ms = Some(500), KWS enforces wall-clock cooldown even on non-overlapping spans.
         assert!(matches!(
             matcher.match_text_with_span("бласт", &settings, &enabled, &p2, Some((0, 4800))),
             Some(MatchOutcome::Accepted(_))
         ));
-        // Overlapping repeat 3200..6400 -> DUPLICATE
-        assert!(matches!(
-            matcher.match_text_with_span("бласт", &settings, &enabled, &p2, Some((3200, 6400))),
-            Some(MatchOutcome::Duplicate(_))
-        ));
-        // Adjacent non-overlapping repeat 4800..9600 ("бласт бласт") -> ACCEPTED immediately!
         assert!(matches!(
             matcher.match_text_with_span("бласт", &settings, &enabled, &p2, Some((4800, 9600))),
+            Some(MatchOutcome::Duplicate(_))
+        ));
+
+        // With cooldown_ms = Some(0), overlapping repeats remain DUPLICATE while adjacent repeats ACCEPT.
+        let mut no_cd_binds = binds.clone();
+        no_cd_binds[0].cooldown_ms = Some(0);
+        let mut no_cd_matcher = BindMatcher::new(&no_cd_binds);
+        assert!(matches!(
+            no_cd_matcher.match_text_with_span("бласт", &settings, &enabled, &p2, Some((0, 4800))),
             Some(MatchOutcome::Accepted(_))
         ));
+        assert!(matches!(
+            no_cd_matcher.match_text_with_span("бласт", &settings, &enabled, &p2, Some((3200, 6400))),
+            Some(MatchOutcome::Duplicate(_))
+        ));
+        assert!(matches!(
+            no_cd_matcher.match_text_with_span("бласт", &settings, &enabled, &p2, Some((4800, 9600))),
+            Some(MatchOutcome::Accepted(_))
+        ));
+    }
+
+    #[test]
+    fn bind_matcher_matches_multiple_commands_in_one_phrase() {
+        let mut settings = AppSettings::default();
+        settings.language = Language::Ru;
+        settings.cooldown_ms = 400;
+        let mk = |id: &str, phrases: Vec<&str>, key: &str| BindEntry {
+            id: id.into(),
+            trigger_type: TriggerType::Speech,
+            phrases: phrases.into_iter().map(str::to_string).collect(),
+            key: key.into(),
+            enabled: true,
+            language: BindLanguage::Ru,
+            cooldown_ms: None,
+            hold_duration_ms: None,
+            sound_samples: Vec::new(),
+            sound_threshold: None,
+            threshold: None,
+            action_type: ActionType::Key,
+            launch_target: None,
+            macro_steps: None,
+            folder_id: Some(DEFAULT_FOLDER_ID.into()),
+            triggers_phase2: false,
+            phase_scope: PhaseScope::Both,
+            phase2_phrases: None,
+        };
+        let binds = vec![
+            mk("jump", vec!["прыжок"], "space"),
+            mk("reload", vec!["перезарядка"], "r"),
+            mk("first_skill", vec!["первый скилл"], "1"),
+            mk("skill", vec!["скилл"], "2"),
+        ];
+        let enabled: HashSet<String> = [DEFAULT_FOLDER_ID.to_string()].into_iter().collect();
+        let p2: HashSet<String> = HashSet::new();
+        let mut matcher = BindMatcher::new(&binds);
+
+        // Two distinct commands in one phrase fire left-to-right.
+        let hits = matcher.match_all_text_with_span("прыжок перезарядка", &settings, &enabled, &p2, None);
+        let ids: Vec<&str> = hits
+            .iter()
+            .filter_map(|o| match o {
+                MatchOutcome::Accepted(m) => Some(m.bind_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec!["jump", "reload"]);
+
+        // Immediate repeat marks both as DUPLICATE (per-bind cooldown).
+        let dups = matcher.match_all_text_with_span("прыжок перезарядка", &settings, &enabled, &p2, None);
+        assert_eq!(dups.len(), 2);
+        assert!(dups.iter().all(|o| matches!(o, MatchOutcome::Duplicate(_))));
+
+        // Multi-word phrase wins over overlapping shorter single-word phrase.
+        let overlap_hits = matcher.match_all_text_with_span("первый скилл", &settings, &enabled, &p2, None);
+        let overlap_ids: Vec<&str> = overlap_hits
+            .iter()
+            .filter_map(|o| match o {
+                MatchOutcome::Accepted(m) => Some(m.bind_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(overlap_ids, vec!["first_skill"]);
+
+        // Order follows spoken left-to-right order regardless of bind list order.
+        let mut m2 = BindMatcher::new(&binds);
+        let rev_hits = m2.match_all_text_with_span("перезарядка первый скилл прыжок", &settings, &enabled, &p2, None);
+        let rev_ids: Vec<&str> = rev_hits
+            .iter()
+            .filter_map(|o| match o {
+                MatchOutcome::Accepted(m) => Some(m.bind_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rev_ids, vec!["reload", "first_skill", "jump"]);
+    }
+
+    #[test]
+    fn tone_unconsumed_suffix_tracks_partial_and_multiword_progress() {
+        assert_eq!(
+            unconsumed_suffix_from("первый скилл", 0),
+            ("первый скилл".to_string(), 0)
+        );
+        assert_eq!(
+            unconsumed_suffix_from("прыжок перезарядка", 1),
+            ("перезарядка".to_string(), 1)
+        );
+        assert_eq!(
+            unconsumed_suffix_from("прыжок перезарядка", 2),
+            (String::new(), 2)
+        );
+        // CTC shrink guard
+        assert_eq!(unconsumed_suffix_from("прыжок", 3), (String::new(), 1));
+    }
+
+    #[test]
+    fn tone_creates_cleanly_with_ru_model_if_present() {
+        let model_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("models")
+            .join("t_one")
+            .join("ru")
+            .join("fp32");
+        if !model_dir.join("model.onnx").is_file() || !model_dir.join("tokens.txt").is_file() {
+            return;
+        }
+        let files = ResolvedSingleModelFiles {
+            model: model_dir.join("model.onnx"),
+            tokens: model_dir.join("tokens.txt"),
+        };
+        let rec = LocalToneEngine::create_recognizer(&files, true);
+        assert!(rec.is_ok(), "T-one recognizer must initialize cleanly: {:?}", rec.err());
     }
 }
 
@@ -3220,6 +3966,7 @@ pub fn run_wav_dry_run(
                 phase2_active,
                 &thresholds,
                 true,
+                true,
             );
             for sm in hits {
                 if sm.status == "ACCEPTED" {
@@ -3278,13 +4025,17 @@ pub fn run_wav_dry_run(
                     if tr.text.trim().is_empty() {
                         continue;
                     }
-                    if let Some(outcome) = matcher.match_text_with_span(
+                    let (outcomes, max_end_word) = matcher.match_all_text_with_span_and_end(
                         &tr.text,
                         &local_settings,
                         &enabled_folders,
                         phase2_active,
                         tr.span,
-                    ) {
+                    );
+                    if max_end_word > 0 {
+                        eng.advance_consumed_words(max_end_word);
+                    }
+                    for outcome in outcomes {
                         let (matched, status) = match outcome {
                             MatchOutcome::Accepted(m) => {
                                 accepted_count += 1;
@@ -3306,7 +4057,7 @@ pub fn run_wav_dry_run(
                             matched.action_type,
                             matched.launch_target,
                             matched.phrase,
-                            tr.text,
+                            tr.text.clone(),
                             key_lbl,
                             matched.score,
                             tr.latency_ms,
@@ -3328,13 +4079,17 @@ pub fn run_wav_dry_run(
                     if tr.text.trim().is_empty() {
                         continue;
                     }
-                    if let Some(outcome) = matcher.match_text_with_span(
+                    let (outcomes, max_end_word) = matcher.match_all_text_with_span_and_end(
                         &tr.text,
                         &local_settings,
                         &enabled_folders,
                         phase2_active,
                         tr.span,
-                    ) {
+                    );
+                    if max_end_word > 0 {
+                        eng.advance_consumed_words(max_end_word);
+                    }
+                    for outcome in outcomes {
                         let (matched, status) = match outcome {
                             MatchOutcome::Accepted(m) => {
                                 accepted_count += 1;
@@ -3356,7 +4111,7 @@ pub fn run_wav_dry_run(
                             matched.action_type,
                             matched.launch_target,
                             matched.phrase,
-                            tr.text,
+                            tr.text.clone(),
                             key_lbl,
                             matched.score,
                             tr.latency_ms,

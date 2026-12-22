@@ -20,7 +20,7 @@ use config::{
     DEFAULT_FOLDER_ID,
 };
 use crossbeam_channel::bounded;
-use keys::{key_to_vk_code, validate_combo, KeyExecutor};
+use keys::{is_windows_system_key, key_to_vk_code, validate_combo, KeyExecutor};
 use models::{
     build_models_catalog, delete_local_model_impl, download_local_model_impl, LocalModelsCatalog,
 };
@@ -310,21 +310,138 @@ async fn export_folder_to_file(
     Ok(Some(path))
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogMacroStepPreview {
+    key: String,
+    hold_ms: u64,
+    hold_max_ms: Option<u64>,
+    delay_after_ms: u64,
+    delay_after_max_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogMacroPreviewItem {
+    name: String,
+    steps: Vec<CatalogMacroStepPreview>,
+    removed_steps: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogImportPreview {
+    folder_name: String,
+    total_binds: usize,
+    removed_launch_count: usize,
+    removed_win_key_binds: usize,
+    stripped_macro_steps: usize,
+    removed_empty_macros: usize,
+    macros: Vec<CatalogMacroPreviewItem>,
+}
+
+fn sanitize_catalog_bundle(
+    mut bundle: ExportedFolderBundle,
+) -> (ExportedFolderBundle, CatalogImportPreview) {
+    let mut removed_launch_count = 0usize;
+    let mut removed_win_key_binds = 0usize;
+    let mut stripped_macro_steps = 0usize;
+    let mut removed_empty_macros = 0usize;
+    let mut macros = Vec::new();
+    let mut safe_binds = Vec::new();
+
+    for mut bind in bundle.binds.into_iter() {
+        if bind.action_type == ActionType::Launch {
+            removed_launch_count += 1;
+            continue;
+        }
+        if bind.action_type == ActionType::Key && is_windows_system_key(&bind.key) {
+            removed_win_key_binds += 1;
+            continue;
+        }
+        if bind.action_type == ActionType::Macro {
+            let orig_steps = bind.macro_steps.take().unwrap_or_default();
+            let mut safe_steps = Vec::with_capacity(orig_steps.len());
+            let mut removed_here = 0usize;
+            for step in orig_steps {
+                if is_windows_system_key(&step.key) {
+                    removed_here += 1;
+                    stripped_macro_steps += 1;
+                } else {
+                    safe_steps.push(step);
+                }
+            }
+            let bind_name = bind
+                .phrases
+                .first()
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Macro".to_string());
+            if safe_steps.is_empty() {
+                removed_empty_macros += 1;
+                if removed_here > 0 {
+                    macros.push(CatalogMacroPreviewItem {
+                        name: bind_name,
+                        steps: Vec::new(),
+                        removed_steps: removed_here,
+                    });
+                }
+                continue;
+            }
+            macros.push(CatalogMacroPreviewItem {
+                name: bind_name,
+                steps: safe_steps
+                    .iter()
+                    .map(|s| CatalogMacroStepPreview {
+                        key: s.key.clone(),
+                        hold_ms: s.hold_ms,
+                        hold_max_ms: s.hold_max_ms,
+                        delay_after_ms: s.delay_after_ms,
+                        delay_after_max_ms: s.delay_after_max_ms,
+                    })
+                    .collect(),
+                removed_steps: removed_here,
+            });
+            bind.macro_steps = Some(safe_steps);
+        }
+        safe_binds.push(bind);
+    }
+
+    let total_binds = safe_binds.len();
+    bundle.binds = safe_binds;
+    let preview = CatalogImportPreview {
+        folder_name: bundle.folder.name.clone(),
+        total_binds,
+        removed_launch_count,
+        removed_win_key_binds,
+        stripped_macro_steps,
+        removed_empty_macros,
+        macros,
+    };
+    (bundle, preview)
+}
+
 fn import_bundle_from_json_str(
     state: &State<'_, AppState>,
     raw: &str,
     ui_en: bool,
-    strip_launch: bool,
+    from_catalog: bool,
 ) -> Result<AppConfig, String> {
     static IMPORT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-    let mut bundle: ExportedFolderBundle = serde_json::from_str(raw).map_err(|e| {
+    let parsed: ExportedFolderBundle = serde_json::from_str(raw).map_err(|e| {
         if ui_en {
             format!("Invalid folder JSON: {e}")
         } else {
             format!("Неверный формат JSON-файла папки: {e}")
         }
     })?;
+
+    let mut bundle = if from_catalog {
+        sanitize_catalog_bundle(parsed).0
+    } else {
+        parsed
+    };
 
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -337,14 +454,11 @@ fn import_bundle_from_json_str(
     let mut cfg = state.config.lock().unwrap();
     cfg.folders.push(bundle.folder);
     for (idx, mut bind) in bundle.binds.into_iter().enumerate() {
-        if strip_launch && bind.action_type == ActionType::Launch {
-            continue;
-        }
         bind.id = format!("bind-{ts}-{seq}-{idx}");
         bind.folder_id = Some(new_folder_id.clone());
         // Strip orphaned local WAV filenames on cross-PC / catalog imports
         if bind.trigger_type == TriggerType::Sound {
-            if strip_launch {
+            if from_catalog {
                 bind.sound_samples.clear();
             } else {
                 bind.sound_samples.retain(|f| {
@@ -364,6 +478,22 @@ fn import_bundle_from_json_str(
         .stt
         .update_config(cfg.settings.clone(), cfg.folders.clone(), cfg.binds.clone());
     Ok(cfg.clone())
+}
+
+#[tauri::command]
+fn preview_catalog_import(
+    state: State<'_, AppState>,
+    json_str: String,
+) -> Result<CatalogImportPreview, String> {
+    let ui_en = state.config.lock().unwrap().settings.ui_language.as_deref() == Some("en");
+    let parsed: ExportedFolderBundle = serde_json::from_str(&json_str).map_err(|e| {
+        if ui_en {
+            format!("Invalid folder JSON: {e}")
+        } else {
+            format!("Неверный формат JSON-файла папки: {e}")
+        }
+    })?;
+    Ok(sanitize_catalog_bundle(parsed).1)
 }
 
 #[tauri::command]
@@ -1290,6 +1420,7 @@ pub fn run() {
             get_phase2_states,
             export_folder_to_file,
             import_folder_from_file,
+            preview_catalog_import,
             import_folder_from_json,
             upsert_bind,
             delete_bind,
@@ -1330,4 +1461,128 @@ pub fn run() {
                 tray::remove_tray_icon(app);
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use config::{BindLanguage, MacroStep, PhaseScope};
+
+    #[test]
+    fn sanitize_catalog_bundle_strips_win_keys_and_launch_binds() {
+        let mk_step = |key: &str| MacroStep {
+            key: key.to_string(),
+            hold_ms: 30,
+            hold_max_ms: None,
+            delay_after_ms: 20,
+            delay_after_max_ms: None,
+        };
+        let bundle = ExportedFolderBundle {
+            folder: BindFolder::default_general(true),
+            binds: vec![
+                BindEntry {
+                    id: "b1".into(),
+                    trigger_type: TriggerType::Speech,
+                    phrases: vec!["attack".into()],
+                    key: "Win+R".into(),
+                    enabled: true,
+                    language: BindLanguage::En,
+                    cooldown_ms: None,
+                    hold_duration_ms: None,
+                    sound_samples: Vec::new(),
+                    sound_threshold: None,
+                    threshold: None,
+                    action_type: ActionType::Key,
+                    launch_target: None,
+                    macro_steps: None,
+                    folder_id: None,
+                    triggers_phase2: false,
+                    phase_scope: PhaseScope::Both,
+                    phase2_phrases: None,
+                },
+                BindEntry {
+                    id: "b2".into(),
+                    trigger_type: TriggerType::Speech,
+                    phrases: vec!["run".into()],
+                    key: String::new(),
+                    enabled: true,
+                    language: BindLanguage::En,
+                    cooldown_ms: None,
+                    hold_duration_ms: None,
+                    sound_samples: Vec::new(),
+                    sound_threshold: None,
+                    threshold: None,
+                    action_type: ActionType::Launch,
+                    launch_target: Some("cmd.exe".into()),
+                    macro_steps: None,
+                    folder_id: None,
+                    triggers_phase2: false,
+                    phase_scope: PhaseScope::Both,
+                    phase2_phrases: None,
+                },
+                BindEntry {
+                    id: "b3".into(),
+                    trigger_type: TriggerType::Speech,
+                    phrases: vec!["combo".into()],
+                    key: String::new(),
+                    enabled: true,
+                    language: BindLanguage::En,
+                    cooldown_ms: None,
+                    hold_duration_ms: None,
+                    sound_samples: Vec::new(),
+                    sound_threshold: None,
+                    threshold: None,
+                    action_type: ActionType::Macro,
+                    launch_target: None,
+                    macro_steps: Some(vec![
+                        mk_step("LWin+r"),
+                        mk_step("q"),
+                        mk_step("Meta+d"),
+                        mk_step("Super"),
+                        mk_step("rwin"),
+                        mk_step("ctrl+c"),
+                    ]),
+                    folder_id: None,
+                    triggers_phase2: false,
+                    phase_scope: PhaseScope::Both,
+                    phase2_phrases: None,
+                },
+                BindEntry {
+                    id: "b4".into(),
+                    trigger_type: TriggerType::Speech,
+                    phrases: vec!["bad_macro".into()],
+                    key: String::new(),
+                    enabled: true,
+                    language: BindLanguage::En,
+                    cooldown_ms: None,
+                    hold_duration_ms: None,
+                    sound_samples: Vec::new(),
+                    sound_threshold: None,
+                    threshold: None,
+                    action_type: ActionType::Macro,
+                    launch_target: None,
+                    macro_steps: Some(vec![mk_step("win+r")]),
+                    folder_id: None,
+                    triggers_phase2: false,
+                    phase_scope: PhaseScope::Both,
+                    phase2_phrases: None,
+                },
+            ],
+        };
+
+        let (clean, preview) = sanitize_catalog_bundle(bundle);
+        assert_eq!(preview.removed_win_key_binds, 1);
+        assert_eq!(preview.removed_launch_count, 1);
+        assert_eq!(preview.stripped_macro_steps, 5);
+        assert_eq!(preview.removed_empty_macros, 1);
+        assert_eq!(clean.binds.len(), 1);
+        let kept_steps: Vec<&str> = clean.binds[0]
+            .macro_steps
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|s| s.key.as_str())
+            .collect();
+        assert_eq!(kept_steps, vec!["q", "ctrl+c"]);
+    }
 }

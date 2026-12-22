@@ -7,7 +7,7 @@ use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io::Cursor;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
@@ -68,6 +68,13 @@ struct DeepgramAlternative {
     transcript: String,
 }
 
+pub const CLOUD_RESPONSE_TTL_MS: u64 = 1_500;
+
+#[inline]
+pub fn is_cloud_response_expired(elapsed_ms: u64, ttl_ms: u64) -> bool {
+    elapsed_ms > ttl_ms
+}
+
 const CLOUD_PRE_ROLL_SAMPLES: usize = 16_000 * 160 / 1000; // 160 ms
 const DEEPGRAM_HANGOVER_SAMPLES: usize = 16_000 * 260 / 1000; // 260 ms
 const GROQ_MIN_SPEECH_SAMPLES: usize = 16_000 * 128 / 1000; // 128 ms
@@ -77,6 +84,8 @@ pub struct DeepgramEngine {
     evt_rx: Receiver<DeepgramEvt>,
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
+    ptt_generation: Arc<AtomicU64>,
+    active_gen: u64,
     pre_roll: VecDeque<f32>,
     hangover_samples: usize,
     last_audio_sent: Option<Instant>,
@@ -86,7 +95,7 @@ pub struct DeepgramEngine {
 }
 
 impl DeepgramEngine {
-    pub fn new(settings: &AppSettings) -> Result<Self, String> {
+    pub fn new(settings: &AppSettings, ptt_generation: Arc<AtomicU64>) -> Result<Self, String> {
         let ui_en = settings.ui_language.as_deref() == Some("en");
         let api_key = settings.deepgram_api_key.trim().to_string();
         if api_key.is_empty() {
@@ -249,11 +258,14 @@ impl DeepgramEngine {
             }
         });
 
+        let active_gen = ptt_generation.load(Ordering::Acquire);
         Ok(Self {
             cmd_tx,
             evt_rx,
             shutdown,
             shutdown_notify,
+            ptt_generation,
+            active_gen,
             pre_roll: VecDeque::with_capacity(CLOUD_PRE_ROLL_SAMPLES),
             hangover_samples: 0,
             last_audio_sent: None,
@@ -311,6 +323,18 @@ impl SttEngine for DeepgramEngine {
             }
         }
 
+        let cur_gen = self.ptt_generation.load(Ordering::Acquire);
+        if cur_gen != self.active_gen {
+            self.active_gen = cur_gen;
+            self.pre_roll.clear();
+            self.hangover_samples = 0;
+            self.last_audio_sent = None;
+            self.consumed_prefix_words = 0;
+            self.last_raw_text.clear();
+            self.last_emitted_text.clear();
+            while self.evt_rx.try_recv().is_ok() {}
+            return Ok(Vec::new());
+        }
         let mut out = Vec::new();
         while let Ok(evt) = self.evt_rx.try_recv() {
             match evt {
@@ -320,6 +344,19 @@ impl SttEngine for DeepgramEngine {
                         .last_audio_sent
                         .map(|t| t.elapsed().as_millis() as u64)
                         .unwrap_or(0);
+                    if self.hangover_samples == 0
+                        && is_cloud_response_expired(latency_ms, CLOUD_RESPONSE_TTL_MS)
+                    {
+                        eprintln!(
+                            "[VoiceBind][cloud] Dropped expired Deepgram transcript ({latency_ms} ms > {CLOUD_RESPONSE_TTL_MS} ms TTL)"
+                        );
+                        if is_final {
+                            self.consumed_prefix_words = 0;
+                            self.last_raw_text.clear();
+                            self.last_emitted_text.clear();
+                        }
+                        continue;
+                    }
 
                     let norm_words: Vec<String> = normalize_text(&text)
                         .split_whitespace()
@@ -349,6 +386,10 @@ impl SttEngine for DeepgramEngine {
                             utterance_ms: None,
                             should_reset_on_match: true,
                             span: None,
+                            ptt_gen: Some(self.active_gen),
+                            sent_at: self.last_audio_sent,
+                            wait_ms: None,
+                            infer_ms: None,
                         });
                     }
 
@@ -372,6 +413,16 @@ impl SttEngine for DeepgramEngine {
             self.consumed_prefix_words = wc;
         }
         self.last_emitted_text.clear();
+        self.pre_roll.clear();
+        self.hangover_samples = 0;
+        let next_gen = self.ptt_generation.load(Ordering::Acquire);
+        if next_gen != self.active_gen {
+            self.active_gen = next_gen;
+            self.last_audio_sent = None;
+            self.consumed_prefix_words = 0;
+            self.last_raw_text.clear();
+            while self.evt_rx.try_recv().is_ok() {}
+        }
     }
 
     fn update_config(&mut self, _settings: &AppSettings, _binds: &[BindEntry]) -> Result<(), String> {
@@ -402,7 +453,11 @@ struct OpenAiTranscriptionResp {
 }
 
 enum GroqEvt {
-    Transcript(SttTranscript),
+    Transcript {
+        transcript: SttTranscript,
+        sent_at: Instant,
+        generation: u64,
+    },
     Error(String),
 }
 
@@ -414,6 +469,8 @@ pub struct GroqOpenAiEngine {
     language: Language,
     ui_en: bool,
     vad_silence_ms: u64,
+    ptt_generation: Arc<AtomicU64>,
+    local_reset_gen: u64,
     pre_roll: VecDeque<f32>,
     speech_buf: Vec<f32>,
     in_speech: bool,
@@ -423,7 +480,7 @@ pub struct GroqOpenAiEngine {
 }
 
 impl GroqOpenAiEngine {
-    pub fn new(settings: &AppSettings) -> Result<Self, String> {
+    pub fn new(settings: &AppSettings, ptt_generation: Arc<AtomicU64>) -> Result<Self, String> {
         let ui_en = settings.ui_language.as_deref() == Some("en");
         let api_key = settings.groq_api_key.trim().to_string();
         if api_key.is_empty() {
@@ -446,6 +503,7 @@ impl GroqOpenAiEngine {
 
         let (evt_tx, evt_rx) = bounded::<GroqEvt>(32);
 
+        let local_reset_gen = ptt_generation.load(Ordering::Acquire);
         Ok(Self {
             client,
             api_key,
@@ -454,6 +512,8 @@ impl GroqOpenAiEngine {
             language: settings.language,
             ui_en,
             vad_silence_ms: settings.groq_vad_silence_ms,
+            ptt_generation,
+            local_reset_gen,
             pre_roll: VecDeque::with_capacity(CLOUD_PRE_ROLL_SAMPLES),
             speech_buf: Vec::with_capacity(16_000 * 3),
             in_speech: false,
@@ -492,6 +552,8 @@ impl GroqOpenAiEngine {
         let lang = self.language.as_str().to_string();
         let ui_en = self.ui_en;
         let evt_tx = self.evt_tx.clone();
+        let ptt_generation = Arc::clone(&self.ptt_generation);
+        let req_gen = self.local_reset_gen;
         let started = Instant::now();
 
         runtime().spawn(async move {
@@ -533,15 +595,37 @@ impl GroqOpenAiEngine {
                     }
                     match r.json::<OpenAiTranscriptionResp>().await {
                         Ok(parsed) => {
+                            let elapsed_ms = started.elapsed().as_millis() as u64;
+                            let cur_gen = ptt_generation.load(Ordering::Acquire);
+                            if cur_gen != req_gen {
+                                eprintln!(
+                                    "[VoiceBind][cloud] Dropped stale Groq response (generation {req_gen} != {cur_gen}, {elapsed_ms} ms)"
+                                );
+                                return;
+                            }
+                            if is_cloud_response_expired(elapsed_ms, CLOUD_RESPONSE_TTL_MS) {
+                                eprintln!(
+                                    "[VoiceBind][cloud] Dropped expired Groq response ({elapsed_ms} ms > {CLOUD_RESPONSE_TTL_MS} ms TTL)"
+                                );
+                                return;
+                            }
                             let trimmed = parsed.text.trim().to_string();
-                            let _ = evt_tx.try_send(GroqEvt::Transcript(SttTranscript {
-                                text: trimmed,
-                                is_final: true,
-                                latency_ms: started.elapsed().as_millis() as u64,
-                                utterance_ms: Some(utterance_ms),
-                                should_reset_on_match: false,
-                                span: None,
-                            }));
+                            let _ = evt_tx.try_send(GroqEvt::Transcript {
+                                transcript: SttTranscript {
+                                    text: trimmed,
+                                    is_final: true,
+                                    latency_ms: elapsed_ms,
+                                    utterance_ms: Some(utterance_ms),
+                                    should_reset_on_match: false,
+                                    span: None,
+                                    ptt_gen: Some(req_gen),
+                                    sent_at: Some(started),
+                                    wait_ms: None,
+                                    infer_ms: Some(elapsed_ms),
+                                },
+                                sent_at: started,
+                                generation: req_gen,
+                            });
                         }
                         Err(e) => {
                             let _ = evt_tx.try_send(GroqEvt::Error(if ui_en {
@@ -607,10 +691,37 @@ impl SttEngine for GroqOpenAiEngine {
             }
         }
 
+        let cur_gen = self.ptt_generation.load(Ordering::Acquire);
+        if cur_gen != self.local_reset_gen {
+            self.local_reset_gen = cur_gen;
+            self.speech_buf.clear();
+            self.pre_roll.clear();
+            self.in_speech = false;
+            self.silence_samples = 0;
+        }
         let mut out = Vec::new();
         while let Ok(evt) = self.evt_rx.try_recv() {
             match evt {
-                GroqEvt::Transcript(t) => out.push(t),
+                GroqEvt::Transcript {
+                    transcript,
+                    sent_at,
+                    generation,
+                } => {
+                    let elapsed_ms = sent_at.elapsed().as_millis() as u64;
+                    if generation != cur_gen {
+                        eprintln!(
+                            "[VoiceBind][cloud] Dropped stale Groq transcript at drain (gen {generation} != {cur_gen}, {elapsed_ms} ms)"
+                        );
+                        continue;
+                    }
+                    if is_cloud_response_expired(elapsed_ms, CLOUD_RESPONSE_TTL_MS) {
+                        eprintln!(
+                            "[VoiceBind][cloud] Dropped expired Groq transcript at drain ({elapsed_ms} ms > {CLOUD_RESPONSE_TTL_MS} ms TTL)"
+                        );
+                        continue;
+                    }
+                    out.push(transcript);
+                }
                 GroqEvt::Error(err) => return Err(err),
             }
         }
@@ -622,6 +733,8 @@ impl SttEngine for GroqOpenAiEngine {
         self.pre_roll.clear();
         self.in_speech = false;
         self.silence_samples = 0;
+        self.local_reset_gen = self.ptt_generation.load(Ordering::Acquire);
+        while self.evt_rx.try_recv().is_ok() {}
     }
 
     fn update_config(&mut self, settings: &AppSettings, _binds: &[BindEntry]) -> Result<(), String> {
@@ -887,5 +1000,13 @@ mod tests {
 
         let client = reqwest::Client::builder().build();
         assert!(client.is_ok());
+    }
+
+    #[test]
+    fn cloud_response_ttl_expires_strictly_after_threshold() {
+        assert!(!is_cloud_response_expired(0, CLOUD_RESPONSE_TTL_MS));
+        assert!(!is_cloud_response_expired(CLOUD_RESPONSE_TTL_MS, CLOUD_RESPONSE_TTL_MS));
+        assert!(is_cloud_response_expired(CLOUD_RESPONSE_TTL_MS + 1, CLOUD_RESPONSE_TTL_MS));
+        assert!(is_cloud_response_expired(4_200, 1_500));
     }
 }

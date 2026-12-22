@@ -570,6 +570,18 @@ pub fn key_to_vk_code(raw: &str) -> Option<i32> {
     }
 }
 
+pub fn is_windows_system_key(combo: &str) -> bool {
+    combo
+        .split('+')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .any(|part| {
+            matches!(
+                part.as_str(),
+                "win" | "lwin" | "rwin" | "meta" | "super" | "cmd" | "osleft" | "osright" | "metaleft" | "metaright"
+            )
+        })
+}
+
 pub fn validate_combo(combo: &str) -> Result<String, String> {
     let steps = parse_combo(combo)?;
     if steps.is_empty() {

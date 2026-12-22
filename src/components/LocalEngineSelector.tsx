@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   Cpu,
@@ -47,6 +48,7 @@ interface LocalEngineSelectorProps {
     precision: ModelPrecision
   ) => void;
   onDeleteModel: (engine: LocalEngineId, language?: string) => void;
+  onSwitchSpeechLanguage?: (lang: Language) => void;
 }
 
 interface MenuCoords {
@@ -58,6 +60,7 @@ interface MenuCoords {
 
 const ENGINE_ORDER: LocalEngineId[] = [
   "gigaam_parakeet",
+  "t_one",
   "kws",
   "whisper",
 ];
@@ -125,6 +128,7 @@ export const LocalEngineSelector: React.FC<LocalEngineSelectorProps> = ({
   onSetEnginePrecision,
   onDownloadModel,
   onDeleteModel,
+  onSwitchSpeechLanguage,
 }) => {
   const [openMenuEngine, setOpenMenuEngine] = useState<LocalEngineId | null>(null);
   const [renderedEngine, setRenderedEngine] = useState<LocalEngineId | null>(null);
@@ -243,7 +247,11 @@ export const LocalEngineSelector: React.FC<LocalEngineSelectorProps> = ({
     ? catalog?.engines.find((e) => e.id === renderedEngine)
     : undefined;
   const portalPrecision: ModelPrecision =
-    renderedEngine && enginePrecisions[renderedEngine] === "fp32" ? "fp32" : "int8";
+    renderedEngine === "t_one"
+      ? "fp32"
+      : renderedEngine && enginePrecisions[renderedEngine] === "fp32"
+        ? "fp32"
+        : "int8";
   const portalMultilingual =
     portalStatus?.isMultilingual ?? renderedEngine === "whisper";
   const isDownloadingPortalEngine =
@@ -284,21 +292,33 @@ export const LocalEngineSelector: React.FC<LocalEngineSelectorProps> = ({
           const status = catalog?.engines.find((e) => e.id === engineId);
           const isSelected = selectedEngine === engineId;
           const activePrec: ModelPrecision =
-            enginePrecisions[engineId] === "fp32" ? "fp32" : "int8";
+            engineId === "t_one"
+              ? "fp32"
+              : enginePrecisions[engineId] === "fp32"
+                ? "fp32"
+                : "int8";
           const isMultilingual =
             status?.isMultilingual ?? engineId === "whisper";
+          const isRussianOnly = engineId === "t_one";
 
           const smartLang = isMultilingual
             ? "multi"
-            : uiLanguage === "ru"
+            : isRussianOnly
               ? "ru"
-              : "en";
+              : uiLanguage === "ru"
+                ? "ru"
+                : "en";
           const smartBadge = isMultilingual ? "RU+EN" : smartLang.toUpperCase();
 
-          const activeLangSlotKey = isMultilingual ? "multi" : speechLanguage;
+          const activeLangSlotKey = isMultilingual
+            ? "multi"
+            : isRussianOnly
+              ? "ru"
+              : speechLanguage;
           const activeLangSlot = status?.languages.find((l) => l.lang === activeLangSlotKey);
           const missingSelectedSpeechLang =
             isSelected &&
+            !isRussianOnly &&
             Boolean(status) &&
             status!.anyInstalled &&
             activeLangSlot !== undefined &&
@@ -313,11 +333,13 @@ export const LocalEngineSelector: React.FC<LocalEngineSelectorProps> = ({
           const isRecommendedCard = engineId === "gigaam_parakeet";
 
           const smartCtaLabel =
-            engineId === "gigaam_parakeet"
-              ? smartLang === "ru"
-                ? t.settings.downloadGigaamRuBtn
-                : t.settings.downloadParakeetEnBtn
-              : t.settings.downloadSmartBtn(smartBadge);
+            engineId === "t_one"
+              ? t.settings.downloadToneRuBtn
+              : engineId === "gigaam_parakeet"
+                ? smartLang === "ru"
+                  ? t.settings.downloadGigaamRuBtn
+                  : t.settings.downloadParakeetEnBtn
+                : t.settings.downloadSmartBtn(smartBadge);
 
           const missingLangCtaLabel =
             engineId === "gigaam_parakeet"
@@ -483,6 +505,27 @@ export const LocalEngineSelector: React.FC<LocalEngineSelectorProps> = ({
                 </div>
               )}
 
+              {isSelected && isRussianOnly && speechLanguage !== "ru" && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="mt-2 ml-4 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[#FF9F0A]/14 border border-[#FF9F0A]/35 px-3 py-2 text-[11px] text-[#FFD68A]"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[#FF9F0A]" />
+                    <span className="leading-snug">{t.settings.toneRuOnlyWarning}</span>
+                  </div>
+                  {onSwitchSpeechLanguage && (
+                    <button
+                      type="button"
+                      onClick={() => onSwitchSpeechLanguage("ru")}
+                      className="shrink-0 rounded-lg bg-[#FF9F0A]/25 hover:bg-[#FF9F0A]/35 border border-[#FF9F0A]/50 px-2.5 py-1 text-[10px] font-semibold text-white cursor-pointer"
+                    >
+                      {t.settings.toneSwitchToRuBtn}
+                    </button>
+                  )}
+                </div>
+              )}
+
               {cardError && (
                 <div className="mt-2 ml-4 rounded-xl bg-[#FF453A]/15 border border-[#FF453A]/35 px-3 py-1.5 text-[11px] text-[#FF6961]">
                   {cardError}
@@ -540,7 +583,11 @@ export const LocalEngineSelector: React.FC<LocalEngineSelectorProps> = ({
                         : t.settings.menuLangMulti;
 
                   const effPrec: ModelPrecision =
-                    portalPrecision === "fp32" && langItem.supportsFp32 ? "fp32" : "int8";
+                    renderedEngine === "t_one"
+                      ? "fp32"
+                      : portalPrecision === "fp32" && langItem.supportsFp32
+                        ? "fp32"
+                        : "int8";
                   const installedInEff =
                     effPrec === "fp32" ? langItem.fp32Installed : langItem.int8Installed;
                   const sizeBytes =
@@ -631,6 +678,7 @@ export const LocalEngineSelector: React.FC<LocalEngineSelectorProps> = ({
               <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-black/35 p-1 border border-white/10">
                 {(["int8", "fp32"] as const).map((prec) => {
                   const active = portalPrecision === prec;
+                  const disabledByModel = renderedEngine === "t_one" && prec === "int8";
                   const qTip =
                     prec === "int8"
                       ? t.tooltips.quantizationInt8
@@ -644,14 +692,20 @@ export const LocalEngineSelector: React.FC<LocalEngineSelectorProps> = ({
                     >
                       <button
                         type="button"
-                        disabled={busyDownloading}
+                        disabled={busyDownloading || disabledByModel}
                         onClick={() => {
-                          const targetLang = portalMultilingual ? "multi" : speechLanguage;
+                          const targetLang = portalMultilingual
+                            ? "multi"
+                            : renderedEngine === "t_one"
+                              ? "ru"
+                              : speechLanguage;
                           const targetSlot = portalStatus.languages.find(
                             (l) => l.lang === targetLang
                           );
                           const supportsTarget =
-                            prec === "int8" || Boolean(targetSlot?.supportsFp32);
+                            prec === "int8"
+                              ? targetSlot?.supportsInt8 !== false
+                              : Boolean(targetSlot?.supportsFp32);
                           const isAlreadyInstalled =
                             prec === "int8"
                               ? Boolean(targetSlot?.int8Installed)
@@ -661,7 +715,7 @@ export const LocalEngineSelector: React.FC<LocalEngineSelectorProps> = ({
                             supportsTarget && !isAlreadyInstalled ? targetLang : null;
                           onSetEnginePrecision(renderedEngine, prec, autoDownloadLang);
                         }}
-                        className={`w-full rounded-lg px-2 py-1.5 text-[11px] font-semibold cursor-pointer disabled:opacity-50 ${
+                        className={`w-full rounded-lg px-2 py-1.5 text-[11px] font-semibold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                           active
                             ? "bg-[#0A84FF] text-white shadow-[0_2px_10px_rgba(10,132,255,0.45)]"
                             : "text-white/60 hover:text-white hover:bg-white/[0.06]"
@@ -677,6 +731,11 @@ export const LocalEngineSelector: React.FC<LocalEngineSelectorProps> = ({
               {renderedEngine === "gigaam_parakeet" && (
                 <p className="px-1 text-[10px] leading-snug text-white/45">
                   {t.settings.menuGigaamInt8Note}
+                </p>
+              )}
+              {renderedEngine === "t_one" && (
+                <p className="px-1 text-[10px] leading-snug text-white/45">
+                  {t.settings.menuToneFp32Note}
                 </p>
               )}
             </div>

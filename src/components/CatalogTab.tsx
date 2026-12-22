@@ -11,6 +11,7 @@ import {
   LogOut,
   RefreshCw,
   Search,
+  ShieldAlert,
   Trash2,
   UploadCloud,
   User,
@@ -32,6 +33,7 @@ import type { Translations } from "../i18n";
 import type {
   AppConfig,
   CatalogBuildSummary,
+  CatalogImportPreview,
   CatalogSort,
   CatalogUser,
 } from "../types";
@@ -65,6 +67,11 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
   const [builds, setBuilds] = useState<CatalogBuildSummary[]>([]);
   const [loading, setLoading] = useState(false);
   const [installingId, setInstallingId] = useState<string | null>(null);
+  const [pendingImport, setPendingImport] = useState<{
+    build: CatalogBuildSummary;
+    folderData: string;
+    preview: CatalogImportPreview;
+  } | null>(null);
   const [installedId, setInstalledId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [likingId, setLikingId] = useState<string | null>(null);
@@ -114,9 +121,30 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
       if (!full.folderData || full.folderData === "{}") {
         throw new Error(t.catalog.errEmptyFolderData);
       }
-      const updated = await invoke<AppConfig>("import_folder_from_json", {
+      const preview = await invoke<CatalogImportPreview>("preview_catalog_import", {
         jsonStr: full.folderData,
       });
+      setPendingImport({ build, folderData: full.folderData, preview });
+    } catch (err) {
+      setNotice({
+        kind: "err",
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setInstallingId(null);
+    }
+  };
+
+  const handleConfirmInstall = async () => {
+    if (!pendingImport || installingId) return;
+    const { build, folderData } = pendingImport;
+    setNotice(null);
+    setInstallingId(build.id);
+    try {
+      const updated = await invoke<AppConfig>("import_folder_from_json", {
+        jsonStr: folderData,
+      });
+      setPendingImport(null);
       // Fire download counter in background without blocking UX
       void trackBuildDownload(build.id);
       setBuilds((prev) =>
@@ -440,6 +468,119 @@ export const CatalogTab: React.FC<CatalogTabProps> = ({
           </div>
         )}
       </div>
+
+      {pendingImport && (
+        <div className="liquid-overlay fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <div className="liquid-glass-modal flex max-h-[85vh] w-full max-w-xl flex-col gap-3 rounded-3xl p-5">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-white">
+                  {t.catalog.previewTitle(pendingImport.preview.folderName)}
+                </h3>
+                <p className="mt-0.5 text-xs text-white/60">
+                  {t.catalog.previewSummary(pendingImport.preview.totalBinds)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingImport(null)}
+                className="rounded-xl p-1.5 text-white/60 hover:bg-white/10 hover:text-white cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {(pendingImport.preview.removedLaunchCount > 0 ||
+              pendingImport.preview.removedWinKeyBinds > 0 ||
+              pendingImport.preview.strippedMacroSteps > 0 ||
+              pendingImport.preview.removedEmptyMacros > 0) && (
+              <div className="flex items-start gap-2 rounded-2xl border border-[#FF9F0A]/45 bg-[#FF9F0A]/12 px-3.5 py-2.5 text-xs text-[#FFD08A]">
+                <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[#FF9F0A]" />
+                <span>
+                  {t.catalog.previewSanitizedWarning(
+                    pendingImport.preview.removedLaunchCount,
+                    pendingImport.preview.removedWinKeyBinds,
+                    pendingImport.preview.strippedMacroSteps,
+                    pendingImport.preview.removedEmptyMacros
+                  )}
+                </span>
+              </div>
+            )}
+
+            <div className="custom-scroll flex-1 space-y-2 overflow-y-auto pr-1">
+              <div className="text-xs font-semibold text-white/80">
+                {pendingImport.preview.macros.length > 0
+                  ? t.catalog.previewMacrosHeading(pendingImport.preview.macros.length)
+                  : t.catalog.previewNoMacros}
+              </div>
+              {pendingImport.preview.macros.map((m, idx) => (
+                <div
+                  key={`${idx}-${m.name}`}
+                  className="rounded-2xl border border-white/12 bg-black/30 p-3 space-y-1.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-white">{m.name}</span>
+                    {m.removedSteps > 0 && (
+                      <span className="rounded-md bg-[#FF453A]/20 px-1.5 py-0.5 text-[10px] font-semibold text-[#FF6961]">
+                        {t.catalog.previewRemovedStepsBadge(m.removedSteps)}
+                      </span>
+                    )}
+                  </div>
+                  {m.steps.length === 0 ? (
+                    <div className="text-[11px] text-[#FF8B84]">
+                      {t.catalog.previewEmptyMacroDropped}
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {m.steps.map((s, si) => {
+                        const hold =
+                          s.holdMaxMs && s.holdMaxMs > s.holdMs
+                            ? `${s.holdMs}-${s.holdMaxMs}ms`
+                            : `${s.holdMs}ms`;
+                        const delay =
+                          s.delayAfterMaxMs && s.delayAfterMaxMs > s.delayAfterMs
+                            ? `${s.delayAfterMs}-${s.delayAfterMaxMs}ms`
+                            : `${s.delayAfterMs}ms`;
+                        return (
+                          <span
+                            key={si}
+                            className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/[0.06] px-2 py-0.5 font-mono text-[11px] text-[#FFD08A]"
+                          >
+                            <span className="font-bold uppercase text-white">{s.key}</span>
+                            <span className="text-white/45">
+                              ({hold}
+                              {si + 1 < m.steps.length ? ` / +${delay}` : ""})
+                            </span>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setPendingImport(null)}
+                className="rounded-xl border border-white/15 bg-white/[0.07] px-4 py-2 text-xs font-semibold text-white/80 hover:bg-white/[0.12] cursor-pointer"
+              >
+                {t.catalog.previewCancelBtn}
+              </button>
+              <button
+                type="button"
+                disabled={installingId !== null}
+                onClick={() => void handleConfirmInstall()}
+                className="btn-accent-shimmer inline-flex items-center gap-1.5 rounded-xl border border-white/25 bg-gradient-to-b from-[#0A84FF] to-[#0066D6] px-4 py-2 text-xs font-semibold text-white cursor-pointer disabled:opacity-55"
+              >
+                {installingId !== null && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>{t.catalog.previewConfirmBtn}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

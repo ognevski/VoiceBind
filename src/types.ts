@@ -42,6 +42,7 @@ export type SttMode = "local" | "groq" | "deepgram";
 export type ModelPrecision = "int8" | "fp32";
 export type LocalEngineId =
   | "gigaam_parakeet"
+  | "t_one"
   | "kws"
   | "whisper";
 export type ActiveTab = "binds" | "catalog" | "log" | "settings";
@@ -138,6 +139,7 @@ export interface AppSettings {
   discordPttSuppression?: boolean;
   discordPttKey?: string;
   emergencyStopHotkey?: string;
+  vadMinSilenceSec?: number;
 }
 
 export interface AppConfig {
@@ -156,6 +158,7 @@ export interface ModelLangStatus {
   lang: string;
   int8Installed: boolean;
   fp32Installed: boolean;
+  supportsInt8?: boolean;
   supportsFp32: boolean;
   int8SizeBytes: number;
   fp32SizeBytes: number;
@@ -285,4 +288,28 @@ export interface LogEntry {
   phrase?: string;
   score?: number;
   status?: "ACCEPTED" | "DUPLICATE" | string;
+}
+
+export interface CatalogMacroStepPreview {
+  key: string;
+  holdMs: number;
+  holdMaxMs?: number | null;
+  delayAfterMs: number;
+  delayAfterMaxMs?: number | null;
+}
+
+export interface CatalogMacroPreviewItem {
+  name: string;
+  steps: CatalogMacroStepPreview[];
+  removedSteps: number;
+}
+
+export interface CatalogImportPreview {
+  folderName: string;
+  totalBinds: number;
+  removedLaunchCount: number;
+  removedWinKeyBinds: number;
+  strippedMacroSteps: number;
+  removedEmptyMacros: number;
+  macros: CatalogMacroPreviewItem[];
 }

@@ -35,6 +35,17 @@ const WAVEFORM_BARS: usize = 96;
 pub const MIN_SOUND_THRESHOLD: f32 = 0.20;
 pub const DEFAULT_SOUND_THRESHOLD: f32 = 0.68;
 pub const MAX_SAMPLES_PER_BIND: usize = 5;
+/// Short impulse triggers (claps, pops, clicks <= 250 ms) may fire in `speech_first`
+/// even while Silero VAD is accumulating speech.
+pub const IMPULSE_MAX_DURATION_MS: u64 = 250;
+/// OnlineDTW path slope / duration constraints to prevent single-frame stretching.
+const DTW_INF: f32 = 1.0e9;
+const MAX_FRAME_REPEATS: u16 = 3;
+const MAX_TEMPLATE_SKIPS: u16 = 2;
+const DTW_MIN_DURATION_RATIO: f32 = 0.50;
+const DTW_MAX_DURATION_RATIO: f32 = 2.00;
+const DTW_IMPULSE_MIN_DURATION_RATIO: f32 = 0.40;
+const DTW_IMPULSE_MAX_DURATION_RATIO: f32 = 2.50;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -369,13 +380,20 @@ impl StreamFeatureTemplate {
     }
 }
 
-/// True online single-row Subsequence DTW (`curr[0] = 0.0`).
-/// Updates exactly one DP row per incoming 10 ms frame in `O(M)` time and zero allocations.
-/// Distance is normalized by template length `M`, mapped to similarity `(1.0 - norm_dist).clamp(0.0, 1.0)`.
+/// True online single-row Subsequence DTW (`curr[0] = 0.0`) with run-length slope caps
+/// (`MAX_FRAME_REPEATS`, `MAX_TEMPLATE_SKIPS`) and duration-ratio gating so one frame can
+/// never stretch across an entire template.
+/// Updates one DP row per incoming 10 ms frame in `O(M)` time and zero allocations.
 #[derive(Debug, Clone)]
 pub struct OnlineDtw {
     prev: Vec<f32>,
     curr: Vec<f32>,
+    prev_span: Vec<u16>,
+    curr_span: Vec<u16>,
+    prev_horiz: Vec<u16>,
+    curr_horiz: Vec<u16>,
+    prev_vert: Vec<u16>,
+    curr_vert: Vec<u16>,
     template_len: usize,
     frames_seen: usize,
 }
@@ -383,20 +401,32 @@ pub struct OnlineDtw {
 impl OnlineDtw {
     pub fn new(template_len: usize) -> Self {
         let len = template_len + 1;
-        let mut prev = vec![1.0e9f32; len];
+        let mut prev = vec![DTW_INF; len];
         prev[0] = 0.0;
         Self {
             prev,
-            curr: vec![1.0e9f32; len],
+            curr: vec![DTW_INF; len],
+            prev_span: vec![0; len],
+            curr_span: vec![0; len],
+            prev_horiz: vec![0; len],
+            curr_horiz: vec![0; len],
+            prev_vert: vec![0; len],
+            curr_vert: vec![0; len],
             template_len,
             frames_seen: 0,
         }
     }
 
     pub fn reset(&mut self) {
-        self.prev.fill(1.0e9f32);
+        self.prev.fill(DTW_INF);
         self.prev[0] = 0.0;
-        self.curr.fill(1.0e9f32);
+        self.curr.fill(DTW_INF);
+        self.prev_span.fill(0);
+        self.curr_span.fill(0);
+        self.prev_horiz.fill(0);
+        self.curr_horiz.fill(0);
+        self.prev_vert.fill(0);
+        self.curr_vert.fill(0);
         self.frames_seen = 0;
     }
 
@@ -408,20 +438,80 @@ impl OnlineDtw {
         }
         self.frames_seen = self.frames_seen.saturating_add(1);
         self.curr[0] = 0.0;
+        self.curr_span[0] = 0;
+        self.curr_horiz[0] = 0;
+        self.curr_vert[0] = 0;
 
         for i in 1..=m {
             let d = (1.0 - dot_slice(feat, &template[i - 1])).clamp(0.0, 2.0);
-            let best_prev = self.prev[i - 1].min(self.prev[i]).min(self.curr[i - 1]);
-            self.curr[i] = d + best_prev;
+            // 1. Diagonal step (t-1, i-1) -> (t, i)
+            let mut best_cost = self.prev[i - 1];
+            let mut best_span = self.prev_span[i - 1].saturating_add(1);
+            let mut best_horiz = 0u16;
+            let mut best_vert = 0u16;
+
+            // 2. Horizontal step (t-1, i) -> (t, i): repeat template frame i on next live frame.
+            if self.prev_horiz[i] < MAX_FRAME_REPEATS {
+                let h_cost = self.prev[i];
+                if h_cost < best_cost {
+                    best_cost = h_cost;
+                    best_span = self.prev_span[i].saturating_add(1);
+                    best_horiz = self.prev_horiz[i].saturating_add(1);
+                    best_vert = 0;
+                }
+            }
+
+            // 3. Vertical step (t, i-1) -> (t, i): reuse current live frame across next template step.
+            if self.curr_vert[i - 1] < MAX_TEMPLATE_SKIPS {
+                let v_cost = self.curr[i - 1];
+                if v_cost < best_cost {
+                    best_cost = v_cost;
+                    best_span = self.curr_span[i - 1];
+                    best_horiz = 0;
+                    best_vert = self.curr_vert[i - 1].saturating_add(1);
+                }
+            }
+
+            if best_cost >= DTW_INF * 0.5 {
+                self.curr[i] = DTW_INF;
+                self.curr_span[i] = 0;
+                self.curr_horiz[i] = 0;
+                self.curr_vert[i] = 0;
+            } else {
+                self.curr[i] = d + best_cost;
+                self.curr_span[i] = best_span;
+                self.curr_horiz[i] = best_horiz;
+                self.curr_vert[i] = best_vert;
+            }
         }
         std::mem::swap(&mut self.prev, &mut self.curr);
+        std::mem::swap(&mut self.prev_span, &mut self.curr_span);
+        std::mem::swap(&mut self.prev_horiz, &mut self.curr_horiz);
+        std::mem::swap(&mut self.prev_vert, &mut self.curr_vert);
 
         // Require at least ~1/3 of template length before emitting a confident match
         // so the very first transient frame cannot prematurely trigger a multi-syllable word.
         if self.frames_seen < (m / 3).max(3) {
             return 0.0;
         }
-        let norm_dist = self.prev[m] / (m as f32);
+        let cost = self.prev[m];
+        let span = self.prev_span[m] as f32;
+        if cost >= DTW_INF * 0.5 || span <= 0.0 {
+            return 0.0;
+        }
+        let (min_ratio, max_ratio) = if m < 10 {
+            (
+                DTW_IMPULSE_MIN_DURATION_RATIO,
+                DTW_IMPULSE_MAX_DURATION_RATIO,
+            )
+        } else {
+            (DTW_MIN_DURATION_RATIO, DTW_MAX_DURATION_RATIO)
+        };
+        let ratio = span / (m as f32);
+        if ratio < min_ratio || ratio > max_ratio {
+            return 0.0;
+        }
+        let norm_dist = cost / (m as f32);
         (1.0 - norm_dist).clamp(0.0, 1.0)
     }
 }
@@ -1211,6 +1301,7 @@ struct CompiledSoundTrigger {
     cooldown_ms: Option<u64>,
     hold_duration_ms: Option<u64>,
     threshold: f32,
+    all_templates_impulse: bool,
     stream_templates: Vec<StreamFeatureTemplate>,
     online_dtw: Vec<OnlineDtw>,
     gate: KeywordGate,
@@ -1280,6 +1371,9 @@ impl SoundTriggerEngine {
                 .or(bind.sound_threshold)
                 .unwrap_or(DEFAULT_SOUND_THRESHOLD)
                 .clamp(MIN_SOUND_THRESHOLD, 0.98);
+            let all_templates_impulse = stream_templates
+                .iter()
+                .all(|t| t.duration_ms <= IMPULSE_MAX_DURATION_MS);
             compiled_dsp.push(CompiledSoundTrigger {
                 bind_id: bind.id.clone(),
                 folder_id: bind
@@ -1296,6 +1390,7 @@ impl SoundTriggerEngine {
                 cooldown_ms: bind.cooldown_ms,
                 hold_duration_ms: bind.hold_duration_ms,
                 threshold,
+                all_templates_impulse,
                 stream_templates,
                 online_dtw,
                 gate: KeywordGate::new(threshold),
@@ -1354,6 +1449,7 @@ impl SoundTriggerEngine {
         phase2_active: &HashSet<String>,
         threshold_overrides: &HashMap<String, f32>,
         allow_emit: bool,
+        allow_long_emit: bool,
     ) -> Vec<SoundMatch> {
         let mut matches = Vec::new();
         if !self.has_triggers() || samples_16k.is_empty() {
@@ -1399,15 +1495,6 @@ impl SoundTriggerEngine {
                         trig.gate.set_high(trig.threshold);
                     }
                 }
-                let in_scope = !all_binds_disabled
-                    && allow_emit
-                    && enabled_folders.contains(&trig.folder_id)
-                    && match trig.phase_scope {
-                        PhaseScope::Both => true,
-                        PhaseScope::Phase1 => !phase2_active.contains(&trig.folder_id),
-                        PhaseScope::Phase2 => phase2_active.contains(&trig.folder_id),
-                    };
-
                 // Always advance OnlineDtw continuously (even if another bind just fired!)
                 let mut max_sim = 0.0f32;
                 let mut matched_dur = 0u64;
@@ -1422,6 +1509,21 @@ impl SoundTriggerEngine {
                     *window_best_score = max_sim;
                     *window_best_idx = Some(idx);
                 }
+
+                // Short impulse triggers (<= 250 ms) may still fire while Silero VAD tracks speech
+                // (`allow_long_emit == false`). Long word-like templates (> 250 ms) remain suppressed
+                // so spoken commands never double-fire.
+                let is_impulse_match = matched_dur > 0 && matched_dur <= IMPULSE_MAX_DURATION_MS;
+                let mode_allows_gate =
+                    allow_emit && (allow_long_emit || trig.all_templates_impulse || is_impulse_match);
+                let in_scope = !all_binds_disabled
+                    && mode_allows_gate
+                    && enabled_folders.contains(&trig.folder_id)
+                    && match trig.phase_scope {
+                        PhaseScope::Both => true,
+                        PhaseScope::Phase1 => !phase2_active.contains(&trig.folder_id),
+                        PhaseScope::Phase2 => phase2_active.contains(&trig.folder_id),
+                    };
 
                 // Do NOT feed 0.0 into gate while audio is active and temporarily suppressed
                 // (e.g. SpeechFirst flicker) so locked gates cannot falsely re-arm mid-word.
@@ -1658,6 +1760,7 @@ mod tests {
                 cooldown_ms: None,
                 hold_duration_ms: None,
                 threshold: 0.78,
+                all_templates_impulse: tpl.duration_ms <= IMPULSE_MAX_DURATION_MS,
                 stream_templates: vec![tpl],
                 online_dtw: vec![dtw],
                 gate: KeywordGate::new(0.78),
@@ -1697,6 +1800,7 @@ mod tests {
                 &enabled_folders,
                 &no_phase2,
                 &empty_overrides,
+                true,
                 true,
             ) {
                 if hit.status == "ACCEPTED" {
@@ -1776,6 +1880,7 @@ mod tests {
                     cooldown_ms: None,
                     hold_duration_ms: None,
                     threshold: 0.90,
+                    all_templates_impulse: tpl.duration_ms <= IMPULSE_MAX_DURATION_MS,
                     stream_templates: vec![tpl],
                     online_dtw: vec![dtw],
                     gate: KeywordGate::new(0.90),
@@ -1807,6 +1912,7 @@ mod tests {
                     &no_phase2,
                     &overrides,
                     true,
+                    true,
                 ) {
                     if (hit.score as f32) > best {
                         best = hit.score as f32;
@@ -1823,5 +1929,112 @@ mod tests {
                 "Self-test for {label} must score > 0.90 and fire ACCEPTED, got peak={peak:.3}, accepted={accepted}"
             );
         }
+    }
+
+    #[test]
+    fn online_dtw_rejects_single_frame_repeat_and_bad_duration() {
+        let word_ref = synth_chirp_word(320.0, 950.0, 480.0, 6400, 0.7);
+        let tpl = StreamFeatureTemplate::from_samples(&word_ref).expect("template must extract");
+        assert!(tpl.frames.len() >= 20, "expected multi-frame chirp template");
+
+        // 1. Feeding 100 identical copies of one frame must NOT stretch across the whole template.
+        let mut dtw = OnlineDtw::new(tpl.frames.len());
+        let repeated_frame = tpl.frames[0];
+        let mut max_repeat_score = 0.0f32;
+        for _ in 0..100 {
+            let s = dtw.step(&repeated_frame, &tpl.frames);
+            if s > max_repeat_score {
+                max_repeat_score = s;
+            }
+        }
+        assert!(
+            max_repeat_score < 0.50,
+            "100x single-frame repeat must stay < 0.50, got {max_repeat_score:.3}"
+        );
+
+        // 2. Extremely compressed input (< 0.50 * m frames) must be rejected by duration ratio.
+        dtw.reset();
+        let stride = 4usize; // ~0.25x duration
+        let mut compressed_max = 0.0f32;
+        for f in tpl.frames.iter().step_by(stride) {
+            let s = dtw.step(f, &tpl.frames);
+            if s > compressed_max {
+                compressed_max = s;
+            }
+        }
+        assert_eq!(
+            compressed_max, 0.0,
+            "0.25x compressed template must be rejected by duration-ratio guard, got {compressed_max:.3}"
+        );
+    }
+
+    #[test]
+    fn speech_first_allows_impulse_during_speech_but_blocks_long_word() {
+        let clap_pcm = synth_pop(600.0, 26.0, 1800, 0.6); // short impulse <= 250 ms
+        let word_pcm = synth_chirp_word(320.0, 950.0, 480.0, 6400, 0.6); // > 250 ms
+        let clap_tpl = StreamFeatureTemplate::from_samples(&clap_pcm).unwrap();
+        let word_tpl = StreamFeatureTemplate::from_samples(&word_pcm).unwrap();
+        assert!(clap_tpl.duration_ms <= IMPULSE_MAX_DURATION_MS);
+        assert!(word_tpl.duration_ms > IMPULSE_MAX_DURATION_MS);
+
+        let make_eng = |id: &str, pcm_tpl: StreamFeatureTemplate| SoundTriggerEngine {
+            triggers: vec![CompiledSoundTrigger {
+                bind_id: id.to_string(),
+                folder_id: DEFAULT_FOLDER_ID.to_string(),
+                triggers_phase2: false,
+                phase_scope: PhaseScope::Both,
+                name: id.to_string(),
+                action_type: ActionType::Key,
+                launch_target: None,
+                macro_steps: None,
+                key: "f".to_string(),
+                cooldown_ms: None,
+                hold_duration_ms: None,
+                threshold: 0.78,
+                all_templates_impulse: pcm_tpl.duration_ms <= IMPULSE_MAX_DURATION_MS,
+                online_dtw: vec![OnlineDtw::new(pcm_tpl.frames.len())],
+                stream_templates: vec![pcm_tpl],
+                gate: KeywordGate::new(0.78),
+                last_dup_emit: None,
+            }],
+            cooldowns: HashMap::new(),
+            extractor: CausalFrameExtractor::new(),
+            silence_frames: 0,
+            window_best_idx: None,
+            window_best_score: 0.0,
+        };
+
+        let enabled: HashSet<String> = [DEFAULT_FOLDER_ID.to_string()].into_iter().collect();
+        let p2 = HashSet::new();
+        let ov = HashMap::new();
+
+        // While speech_busy (`allow_emit = true`, `allow_long_emit = false`):
+        // - Short impulse MUST fire.
+        let mut clap_eng = make_eng("clap", clap_tpl);
+        let mut clap_hits = 0usize;
+        let mut stream = clap_pcm.clone();
+        stream.extend(vec![0.0f32; 3200]);
+        for chunk in stream.chunks(160) {
+            clap_hits += clap_eng
+                .process_streaming(chunk, false, &enabled, &p2, &ov, true, false)
+                .into_iter()
+                .filter(|h| h.status == "ACCEPTED")
+                .count();
+        }
+        assert_eq!(clap_hits, 1, "Short impulse must fire during speech_busy");
+
+        // - Long word template MUST stay suppressed while speech_busy.
+        let mut word_eng = make_eng("word", word_tpl);
+        let mut word_hits = 0usize;
+        let mut wstream = word_pcm.clone();
+        wstream.extend(vec![0.0f32; 3200]);
+        for chunk in wstream.chunks(160) {
+            word_hits += word_eng
+                .process_streaming(chunk, false, &enabled, &p2, &ov, true, false)
+                .into_iter()
+                .filter(|h| h.status == "ACCEPTED")
+                .count();
+        }
+        assert_eq!(word_hits, 0, "Long word template must be suppressed during speech_busy");
     }
 }

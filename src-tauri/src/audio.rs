@@ -3,7 +3,7 @@ use cpal::{
     BufferSize, DeviceId, ErrorKind, FromSample, Sample, SampleFormat, Stream, StreamConfig,
     SupportedBufferSize,
 };
-use crossbeam_channel::Sender;
+use crossbeam_channel::{bounded, Receiver, Sender};
 use serde::Serialize;
 use sherpa_onnx::LinearResampler;
 use std::cell::UnsafeCell;
@@ -186,6 +186,7 @@ impl SpscRing {
 /// real-time audio callback.
 pub struct AudioRingConsumer {
     ring: Arc<SpscRing>,
+    wake_rx: Receiver<()>,
     input_sample_rate: u32,
     resampler: Option<LinearResampler>,
     raw_scratch: Vec<f32>,
@@ -193,7 +194,12 @@ pub struct AudioRingConsumer {
 }
 
 impl AudioRingConsumer {
-    fn new(ring: Arc<SpscRing>, input_sample_rate: u32, ui_en: bool) -> Result<Self, String> {
+    fn new(
+        ring: Arc<SpscRing>,
+        wake_rx: Receiver<()>,
+        input_sample_rate: u32,
+        ui_en: bool,
+    ) -> Result<Self, String> {
         let resampler = if input_sample_rate != TARGET_SAMPLE_RATE {
             Some(
                 LinearResampler::create(input_sample_rate as i32, TARGET_SAMPLE_RATE as i32)
@@ -215,11 +221,18 @@ impl AudioRingConsumer {
 
         Ok(Self {
             ring,
+            wake_rx,
             input_sample_rate: input_sample_rate.max(1),
             resampler,
             raw_scratch: Vec::with_capacity(2048),
             pcm_16k: Vec::with_capacity(2048),
         })
+    }
+
+    /// Non-blocking wakeup signal fired by the CPAL callback whenever new audio enters the ring.
+    #[inline]
+    pub fn wake_rx(&self) -> &Receiver<()> {
+        &self.wake_rx
     }
 
     /// Returns total buffered audio currently waiting in the ring + resample carryover, in ms.
@@ -377,8 +390,27 @@ pub fn list_input_devices() -> Result<Vec<AudioDeviceInfo>, String> {
     Ok(out)
 }
 
+/// Raises the calling thread priority slightly (`THREAD_PRIORITY_ABOVE_NORMAL = 1`)
+/// on Windows so real-time audio wakeup and DSP are not starved by background load.
+#[cfg(windows)]
+pub fn elevate_current_thread_priority() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(h_thread: isize, n_priority: i32) -> i32;
+    }
+    const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn elevate_current_thread_priority() {}
+
 pub struct AudioCapture {
     _stream: Stream,
+    wake_tx: Sender<()>,
     pump_stop: Option<Arc<AtomicBool>>,
     pump_thread: Option<JoinHandle<()>>,
     stream_error: Arc<AtomicBool>,
@@ -419,6 +451,7 @@ impl Drop for AudioCapture {
         if let Some(stop) = self.pump_stop.take() {
             stop.store(true, Ordering::Relaxed);
         }
+        let _ = self.wake_tx.try_send(());
         if let Some(handle) = self.pump_thread.take() {
             let _ = handle.join();
         }
@@ -503,13 +536,17 @@ impl AudioCapture {
         }
 
         let ring = Arc::new(SpscRing::with_capacity_pow2(SPSC_RING_CAPACITY));
-        let consumer = AudioRingConsumer::new(Arc::clone(&ring), input_sample_rate, ui_en)?;
+        let (wake_tx, wake_rx) = bounded::<()>(1);
+        let consumer =
+            AudioRingConsumer::new(Arc::clone(&ring), wake_rx, input_sample_rate, ui_en)?;
         let stream_error = Arc::new(AtomicBool::new(false));
         let stream_error_msg = Arc::new(Mutex::new(None::<String>));
         let dropped_frames = Arc::new(AtomicUsize::new(0));
 
         let build_with_cfg = |cfg: StreamConfig| {
             let ring_cb = Arc::clone(&ring);
+            let wake_cb = wake_tx.clone();
+            let wake_err_cb = wake_tx.clone();
             let err_flag = Arc::clone(&stream_error);
             let err_msg = Arc::clone(&stream_error_msg);
             let dropped_cb = Arc::clone(&dropped_frames);
@@ -527,13 +564,16 @@ impl AudioCapture {
                     }
                 }
                 err_flag.store(true, Ordering::Release);
+                let _ = wake_err_cb.try_send(());
             };
             match sample_format {
                 SampleFormat::F32 => device
                     .build_input_stream(
                         cfg,
                         move |data: &[f32], _| {
-                            ring_cb.push_interleaved(data, channels);
+                            if ring_cb.push_interleaved(data, channels) > 0 {
+                                let _ = wake_cb.try_send(());
+                            }
                         },
                         err_fn,
                         None,
@@ -543,7 +583,9 @@ impl AudioCapture {
                     .build_input_stream(
                         cfg,
                         move |data: &[i16], _| {
-                            ring_cb.push_interleaved(data, channels);
+                            if ring_cb.push_interleaved(data, channels) > 0 {
+                                let _ = wake_cb.try_send(());
+                            }
                         },
                         err_fn,
                         None,
@@ -553,7 +595,9 @@ impl AudioCapture {
                     .build_input_stream(
                         cfg,
                         move |data: &[u16], _| {
-                            ring_cb.push_interleaved(data, channels);
+                            if ring_cb.push_interleaved(data, channels) > 0 {
+                                let _ = wake_cb.try_send(());
+                            }
                         },
                         err_fn,
                         None,
@@ -563,7 +607,9 @@ impl AudioCapture {
                     .build_input_stream(
                         cfg,
                         move |data: &[i32], _| {
-                            ring_cb.push_interleaved(data, channels);
+                            if ring_cb.push_interleaved(data, channels) > 0 {
+                                let _ = wake_cb.try_send(());
+                            }
                         },
                         err_fn,
                         None,
@@ -573,7 +619,9 @@ impl AudioCapture {
                     .build_input_stream(
                         cfg,
                         move |data: &[i8], _| {
-                            ring_cb.push_interleaved(data, channels);
+                            if ring_cb.push_interleaved(data, channels) > 0 {
+                                let _ = wake_cb.try_send(());
+                            }
                         },
                         err_fn,
                         None,
@@ -583,7 +631,9 @@ impl AudioCapture {
                     .build_input_stream(
                         cfg,
                         move |data: &[u8], _| {
-                            ring_cb.push_interleaved(data, channels);
+                            if ring_cb.push_interleaved(data, channels) > 0 {
+                                let _ = wake_cb.try_send(());
+                            }
                         },
                         err_fn,
                         None,
@@ -637,6 +687,7 @@ impl AudioCapture {
         Ok((
             Self {
                 _stream: stream,
+                wake_tx,
                 pump_stop: None,
                 pump_thread: None,
                 stream_error,
@@ -662,6 +713,7 @@ impl AudioCapture {
         let pump = thread::Builder::new()
             .name("voicebind-recorder-pump".to_string())
             .spawn(move || {
+                elevate_current_thread_priority();
                 while !stop_bg.load(Ordering::Relaxed) {
                     let count = consumer.drain_frames(FRAME_HOP_SAMPLES, |slice, rms, captured_at| {
                         let _ = chunk_tx.try_send(AudioChunk {
@@ -671,7 +723,7 @@ impl AudioCapture {
                         });
                     });
                     if count == 0 {
-                        thread::sleep(Duration::from_millis(2));
+                        let _ = consumer.wake_rx().recv_timeout(Duration::from_millis(25));
                     }
                 }
             })
