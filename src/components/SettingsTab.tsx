@@ -177,9 +177,11 @@ export const SettingsTab: React.FC<SettingsTabProps> = ({
   const activeLocalPrecision: ModelPrecision =
     settings.localEngine === "t_one"
       ? "fp32"
-      : settings.enginePrecisions?.[settings.localEngine] === "fp32"
-        ? "fp32"
-        : "int8";
+      : settings.localEngine === "gigaam_v4"
+        ? "int8"
+        : settings.enginePrecisions?.[settings.localEngine] === "fp32"
+          ? "fp32"
+          : "int8";
   const activeEngineStatus = catalog?.engines.find((e) => e.id === settings.localEngine);
 
   const handleSetEnginePrecision = (

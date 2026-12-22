@@ -42,6 +42,7 @@ export type SttMode = "local" | "groq" | "deepgram";
 export type ModelPrecision = "int8" | "fp32";
 export type LocalEngineId =
   | "gigaam_parakeet"
+  | "gigaam_v4"
   | "t_one"
   | "kws"
   | "whisper";

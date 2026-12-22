@@ -319,6 +319,7 @@ export interface Translations {
     menuInt8: string;
     menuFp32: string;
     menuGigaamInt8Note: string;
+    menuGigaamV4Int8Note: string;
     menuToneFp32Note: string;
     toneRuOnlyWarning: string;
     toneSwitchToRuBtn: string;
@@ -416,6 +417,8 @@ export function engineShortName(engine: LocalEngineId | string): string {
   switch (engine) {
     case "gigaam_parakeet":
       return "GigaAM / Parakeet";
+    case "gigaam_v4":
+      return "GigaAM v4";
     case "t_one":
       return "T-one RU";
     case "kws":
@@ -516,8 +519,8 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
       previewSanitizedWarning: (launchCount, winKeyBinds, macroSteps, emptyMacros) => {
         const parts: string[] = [];
         if (launchCount > 0) parts.push(`запуск программ: ${launchCount}`);
-        if (winKeyBinds > 0) parts.push(`бинды с Win/Meta: ${winKeyBinds}`);
-        if (macroSteps > 0) parts.push(`шаги макросов с Win/Meta: ${macroSteps}`);
+        if (winKeyBinds > 0) parts.push(`бинды с Win/Meta/Ctrl+Esc: ${winKeyBinds}`);
+        if (macroSteps > 0) parts.push(`шаги макросов с Win/Meta/Ctrl+Esc: ${macroSteps}`);
         if (emptyMacros > 0) parts.push(`опустевшие макросы: ${emptyMacros}`);
         return `Удалено при проверке безопасности — ${parts.join(", ")}.`;
       },
@@ -744,6 +747,7 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
       menuInt8: "INT8 (Быстрая)",
       menuFp32: "FP32 (Точная)",
       menuGigaamInt8Note: "GigaAM v2 (RU) доступен только в INT8 · Parakeet (EN) поддерживает FP32",
+      menuGigaamV4Int8Note: "GigaAM v4 (RU+EN) поставляется с INT8-энкодером и FP32 decoder/joiner",
       menuToneFp32Note: "T-one (RU) поставляется только в FP32 (model.onnx, 8 кГц)",
       toneRuOnlyWarning: "T-one поддерживает только русский язык. Переключите язык распознавания на RU для работы команд.",
       toneSwitchToRuBtn: "Переключить на RU",
@@ -758,6 +762,13 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
           latency: "~200–350 мс",
           badge: "★ Рекомендуемая",
           badgeTone: "recommended",
+        },
+        gigaam_v4: {
+          title: "GigaAM v4 (RU + EN) (+ Silero VAD)",
+          desc: "Новая офлайн-версия GigaAM (RNN-T INT8) — повышенная точность, русский и английский одновременно",
+          latency: "~200–350 мс",
+          badge: "Новое · RU+EN",
+          badgeTone: "stable",
         },
         t_one: {
           title: "T-one (RU Streaming · 8 кГц)",
@@ -914,6 +925,10 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
           title: "GigaAM v2 (RU) / Parakeet TDT (EN)",
           body: "Фишка: самый стабильный и точный движок — профильные модели отдельно для русского (GigaAM v2) и английского (Parakeet TDT) с Silero VAD.",
         },
+        gigaam_v4: {
+          title: "GigaAM v4 (RU + EN) · RNN-T INT8",
+          body: "Фишка: новое поколение GigaAM (ai-sage/GigaAM-v4, конвертация sherpa-onnx NeMo Transducer). Работает офлайн с Silero VAD и понимает русский + английский без переключения языка.",
+        },
         t_one: {
           title: "T-one (RU Streaming · 8 кГц)",
           body: "Фишка: потоковая русская CTC-модель от VoiceKit (блоки ~300 мс, частота 8 кГц). Срабатывает на промежуточных результатах без ожидания Silero VAD.",
@@ -1017,8 +1032,8 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
       previewSanitizedWarning: (launchCount, winKeyBinds, macroSteps, emptyMacros) => {
         const parts: string[] = [];
         if (launchCount > 0) parts.push(`launch actions: ${launchCount}`);
-        if (winKeyBinds > 0) parts.push(`Win/Meta key binds: ${winKeyBinds}`);
-        if (macroSteps > 0) parts.push(`Win/Meta macro steps: ${macroSteps}`);
+        if (winKeyBinds > 0) parts.push(`Win/Meta/Ctrl+Esc key binds: ${winKeyBinds}`);
+        if (macroSteps > 0) parts.push(`Win/Meta/Ctrl+Esc macro steps: ${macroSteps}`);
         if (emptyMacros > 0) parts.push(`emptied macros: ${emptyMacros}`);
         return `Removed during safety sanitization — ${parts.join(", ")}.`;
       },
@@ -1245,6 +1260,7 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
       menuInt8: "INT8 (Fast)",
       menuFp32: "FP32 (Accurate)",
       menuGigaamInt8Note: "GigaAM v2 (RU) is INT8-only upstream · Parakeet (EN) supports FP32",
+      menuGigaamV4Int8Note: "GigaAM v4 (RU+EN) ships with INT8 encoder and FP32 decoder/joiner",
       menuToneFp32Note: "T-one (RU) ships as FP32 only (model.onnx, 8 kHz)",
       toneRuOnlyWarning: "T-one supports Russian only. Switch speech recognition language to RU to trigger Russian binds.",
       toneSwitchToRuBtn: "Switch to RU",
@@ -1259,6 +1275,13 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
           latency: "~200–350 ms",
           badge: "★ Recommended",
           badgeTone: "recommended",
+        },
+        gigaam_v4: {
+          title: "GigaAM v4 (RU + EN) (+ Silero VAD)",
+          desc: "Newer offline GigaAM generation (RNN-T INT8) — higher accuracy with simultaneous Russian + English",
+          latency: "~200–350 ms",
+          badge: "New · RU+EN",
+          badgeTone: "stable",
         },
         t_one: {
           title: "T-one (RU Streaming · 8 kHz)",
@@ -1414,6 +1437,10 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
         gigaam_parakeet: {
           title: "GigaAM v2 (RU) / Parakeet TDT (EN)",
           body: "Highlights: top stability & accuracy — dedicated models for Russian (GigaAM v2) and English (Parakeet TDT) paired with Silero VAD.",
+        },
+        gigaam_v4: {
+          title: "GigaAM v4 (RU + EN) · RNN-T INT8",
+          body: "Highlights: newer GigaAM generation (ai-sage/GigaAM-v4, sherpa-onnx NeMo Transducer export). Runs offline with Silero VAD for bilingual RU+EN recognition without switching languages.",
         },
         t_one: {
           title: "T-one (RU Streaming · 8 kHz)",

@@ -20,7 +20,10 @@ use config::{
     DEFAULT_FOLDER_ID,
 };
 use crossbeam_channel::bounded;
-use keys::{is_windows_system_key, key_to_vk_code, validate_combo, KeyExecutor};
+use keys::{
+    combo_contains_esc, is_windows_system_key, key_to_vk_code, macro_step_ctrl_transition,
+    validate_combo, KeyExecutor,
+};
 use models::{
     build_models_catalog, delete_local_model_impl, download_local_model_impl, LocalModelsCatalog,
 };
@@ -363,13 +366,19 @@ fn sanitize_catalog_bundle(
             let orig_steps = bind.macro_steps.take().unwrap_or_default();
             let mut safe_steps = Vec::with_capacity(orig_steps.len());
             let mut removed_here = 0usize;
+            let mut ctrl_held = false;
             for step in orig_steps {
-                if is_windows_system_key(&step.key) {
+                let ctrl_transition = macro_step_ctrl_transition(&step.key);
+                let is_esc_while_ctrl_held = ctrl_held && combo_contains_esc(&step.key);
+                if is_windows_system_key(&step.key) || is_esc_while_ctrl_held {
                     removed_here += 1;
                     stripped_macro_steps += 1;
-                } else {
-                    safe_steps.push(step);
+                    continue;
                 }
+                if let Some(down) = ctrl_transition {
+                    ctrl_held = down;
+                }
+                safe_steps.push(step);
             }
             let bind_name = bind
                 .phrases
@@ -1584,5 +1593,73 @@ mod tests {
             .map(|s| s.key.as_str())
             .collect();
         assert_eq!(kept_steps, vec!["q", "ctrl+c"]);
+    }
+
+    #[test]
+    fn sanitize_catalog_bundle_blocks_ctrl_esc_combo_and_held_sequence() {
+        let mk_step = |key: &str| MacroStep {
+            key: key.to_string(),
+            hold_ms: 30,
+            hold_max_ms: None,
+            delay_after_ms: 20,
+            delay_after_max_ms: None,
+        };
+        let mk_bind = |id: &str, action_type: ActionType, key: &str, steps: Option<Vec<MacroStep>>| {
+            BindEntry {
+                id: id.into(),
+                trigger_type: TriggerType::Speech,
+                phrases: vec![id.into()],
+                key: key.into(),
+                enabled: true,
+                language: BindLanguage::En,
+                cooldown_ms: None,
+                hold_duration_ms: None,
+                sound_samples: Vec::new(),
+                sound_threshold: None,
+                threshold: None,
+                action_type,
+                launch_target: None,
+                macro_steps: steps,
+                folder_id: None,
+                triggers_phase2: false,
+                phase_scope: PhaseScope::Both,
+                phase2_phrases: None,
+            }
+        };
+        let bundle = ExportedFolderBundle {
+            folder: BindFolder::default_general(true),
+            binds: vec![
+                mk_bind("k1", ActionType::Key, "Ctrl+Esc", None),
+                mk_bind("k2", ActionType::Key, "LCtrl+Shift+Escape", None),
+                mk_bind(
+                    "m1",
+                    ActionType::Macro,
+                    "",
+                    Some(vec![
+                        mk_step("RCtrl+Escape"),
+                        mk_step("Control+Esc"),
+                        mk_step("e"),
+                        mk_step("KeyDown(Ctrl)"),
+                        mk_step("esc"),
+                        mk_step("KeyUp(Ctrl)"),
+                        mk_step("esc"),
+                    ]),
+                ),
+            ],
+        };
+
+        let (clean, preview) = sanitize_catalog_bundle(bundle);
+        assert_eq!(preview.removed_win_key_binds, 2);
+        assert_eq!(preview.stripped_macro_steps, 3);
+        assert_eq!(clean.binds.len(), 1);
+        let kept: Vec<&str> = clean.binds[0]
+            .macro_steps
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|s| s.key.as_str())
+            .collect();
+        // `esc` while Ctrl is held is stripped; standalone `esc` after KeyUp(Ctrl) is allowed.
+        assert_eq!(kept, vec!["e", "KeyDown(Ctrl)", "KeyUp(Ctrl)", "esc"]);
     }
 }

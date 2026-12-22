@@ -147,6 +147,8 @@ impl Default for RecognitionPriority {
 #[serde(rename_all = "snake_case")]
 pub enum LocalEngineId {
     GigaamParakeet,
+    #[serde(rename = "gigaam_v4")]
+    GigaAmV4,
     #[serde(rename = "t_one")]
     Tone,
     Kws,
@@ -161,6 +163,7 @@ impl<'de> Deserialize<'de> for LocalEngineId {
         let raw = String::deserialize(deserializer)?;
         match raw.trim().to_ascii_lowercase().as_str() {
             "gigaam_parakeet" => Ok(LocalEngineId::GigaamParakeet),
+            "gigaam_v4" | "gigaamv4" => Ok(LocalEngineId::GigaAmV4),
             "t_one" | "tone" => Ok(LocalEngineId::Tone),
             "kws" => Ok(LocalEngineId::Kws),
             "whisper" => Ok(LocalEngineId::Whisper),
@@ -170,8 +173,9 @@ impl<'de> Deserialize<'de> for LocalEngineId {
 }
 
 impl LocalEngineId {
-    pub const ALL: [LocalEngineId; 4] = [
+    pub const ALL: [LocalEngineId; 5] = [
         LocalEngineId::GigaamParakeet,
+        LocalEngineId::GigaAmV4,
         LocalEngineId::Tone,
         LocalEngineId::Kws,
         LocalEngineId::Whisper,
@@ -180,6 +184,7 @@ impl LocalEngineId {
     pub fn as_str(&self) -> &'static str {
         match self {
             LocalEngineId::GigaamParakeet => "gigaam_parakeet",
+            LocalEngineId::GigaAmV4 => "gigaam_v4",
             LocalEngineId::Tone => "t_one",
             LocalEngineId::Kws => "kws",
             LocalEngineId::Whisper => "whisper",
@@ -189,6 +194,7 @@ impl LocalEngineId {
     pub fn from_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "gigaam_parakeet" => Some(LocalEngineId::GigaamParakeet),
+            "gigaam_v4" | "gigaamv4" => Some(LocalEngineId::GigaAmV4),
             "t_one" | "tone" => Some(LocalEngineId::Tone),
             "kws" => Some(LocalEngineId::Kws),
             "whisper" => Some(LocalEngineId::Whisper),
@@ -197,11 +203,14 @@ impl LocalEngineId {
     }
 
     pub fn needs_vad(&self) -> bool {
-        matches!(self, LocalEngineId::GigaamParakeet | LocalEngineId::Whisper)
+        matches!(
+            self,
+            LocalEngineId::GigaamParakeet | LocalEngineId::GigaAmV4 | LocalEngineId::Whisper
+        )
     }
 
     pub fn is_multilingual(&self) -> bool {
-        matches!(self, LocalEngineId::Whisper)
+        matches!(self, LocalEngineId::GigaAmV4 | LocalEngineId::Whisper)
     }
 
     pub fn is_russian_only(&self) -> bool {
@@ -659,6 +668,8 @@ pub fn sanitize_config(cfg: &mut AppConfig) {
         if let Some(raw) = cfg.settings.engine_precisions.get(key) {
             let p = if eng == LocalEngineId::Tone {
                 "fp32"
+            } else if eng == LocalEngineId::GigaAmV4 {
+                "int8"
             } else {
                 match raw.trim().to_ascii_lowercase().as_str() {
                     "fp32" => "fp32",

@@ -60,6 +60,7 @@ interface MenuCoords {
 
 const ENGINE_ORDER: LocalEngineId[] = [
   "gigaam_parakeet",
+  "gigaam_v4",
   "t_one",
   "kws",
   "whisper",
@@ -249,11 +250,13 @@ export const LocalEngineSelector: React.FC<LocalEngineSelectorProps> = ({
   const portalPrecision: ModelPrecision =
     renderedEngine === "t_one"
       ? "fp32"
-      : renderedEngine && enginePrecisions[renderedEngine] === "fp32"
-        ? "fp32"
-        : "int8";
+      : renderedEngine === "gigaam_v4"
+        ? "int8"
+        : renderedEngine && enginePrecisions[renderedEngine] === "fp32"
+          ? "fp32"
+          : "int8";
   const portalMultilingual =
-    portalStatus?.isMultilingual ?? renderedEngine === "whisper";
+    portalStatus?.isMultilingual ?? (renderedEngine === "whisper" || renderedEngine === "gigaam_v4");
   const isDownloadingPortalEngine =
     renderedEngine !== null && downloadingEngine === renderedEngine;
 
@@ -294,11 +297,13 @@ export const LocalEngineSelector: React.FC<LocalEngineSelectorProps> = ({
           const activePrec: ModelPrecision =
             engineId === "t_one"
               ? "fp32"
-              : enginePrecisions[engineId] === "fp32"
-                ? "fp32"
-                : "int8";
+              : engineId === "gigaam_v4"
+                ? "int8"
+                : enginePrecisions[engineId] === "fp32"
+                  ? "fp32"
+                  : "int8";
           const isMultilingual =
-            status?.isMultilingual ?? engineId === "whisper";
+            status?.isMultilingual ?? (engineId === "whisper" || engineId === "gigaam_v4");
           const isRussianOnly = engineId === "t_one";
 
           const smartLang = isMultilingual
@@ -585,9 +590,11 @@ export const LocalEngineSelector: React.FC<LocalEngineSelectorProps> = ({
                   const effPrec: ModelPrecision =
                     renderedEngine === "t_one"
                       ? "fp32"
-                      : portalPrecision === "fp32" && langItem.supportsFp32
-                        ? "fp32"
-                        : "int8";
+                      : renderedEngine === "gigaam_v4"
+                        ? "int8"
+                        : portalPrecision === "fp32" && langItem.supportsFp32
+                          ? "fp32"
+                          : "int8";
                   const installedInEff =
                     effPrec === "fp32" ? langItem.fp32Installed : langItem.int8Installed;
                   const sizeBytes =
@@ -678,7 +685,9 @@ export const LocalEngineSelector: React.FC<LocalEngineSelectorProps> = ({
               <div className="grid grid-cols-2 gap-1.5 rounded-xl bg-black/35 p-1 border border-white/10">
                 {(["int8", "fp32"] as const).map((prec) => {
                   const active = portalPrecision === prec;
-                  const disabledByModel = renderedEngine === "t_one" && prec === "int8";
+                  const disabledByModel =
+                    (renderedEngine === "t_one" && prec === "int8") ||
+                    (renderedEngine === "gigaam_v4" && prec === "fp32");
                   const qTip =
                     prec === "int8"
                       ? t.tooltips.quantizationInt8
@@ -731,6 +740,11 @@ export const LocalEngineSelector: React.FC<LocalEngineSelectorProps> = ({
               {renderedEngine === "gigaam_parakeet" && (
                 <p className="px-1 text-[10px] leading-snug text-white/45">
                   {t.settings.menuGigaamInt8Note}
+                </p>
+              )}
+              {renderedEngine === "gigaam_v4" && (
+                <p className="px-1 text-[10px] leading-snug text-white/45">
+                  {t.settings.menuGigaamV4Int8Note}
                 </p>
               )}
               {renderedEngine === "t_one" && (

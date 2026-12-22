@@ -570,16 +570,96 @@ pub fn key_to_vk_code(raw: &str) -> Option<i32> {
     }
 }
 
+fn is_win_token(part: &str) -> bool {
+    matches!(
+        part,
+        "win"
+            | "lwin"
+            | "rwin"
+            | "meta"
+            | "super"
+            | "cmd"
+            | "osleft"
+            | "osright"
+            | "metaleft"
+            | "metaright"
+    )
+}
+
+fn is_ctrl_token(part: &str) -> bool {
+    matches!(
+        part,
+        "ctrl"
+            | "control"
+            | "lctrl"
+            | "rctrl"
+            | "controlleft"
+            | "controlright"
+            | "leftctrl"
+            | "rightctrl"
+            | "ctrl_l"
+            | "ctrl_r"
+    )
+}
+
+fn is_esc_token(part: &str) -> bool {
+    matches!(part, "esc" | "escape")
+}
+
+/// Returns `true` if the key/combo invokes a Windows Start/system shortcut:
+/// any Win/Meta/Super key, OR `Ctrl+Esc` (including `LCtrl`/`RCtrl`/`Control`/`Escape`
+/// and extra modifiers in any order or case).
 pub fn is_windows_system_key(combo: &str) -> bool {
+    let mut has_ctrl = false;
+    let mut has_esc = false;
+    for part in combo.split('+').map(|s| s.trim().to_ascii_lowercase()) {
+        if is_win_token(&part) {
+            return true;
+        }
+        if is_ctrl_token(&part) {
+            has_ctrl = true;
+        }
+        if is_esc_token(&part) {
+            has_esc = true;
+        }
+    }
+    has_ctrl && has_esc
+}
+
+/// Returns `true` if any key token in a combo/step is Escape.
+pub fn combo_contains_esc(combo: &str) -> bool {
     combo
-        .split('+')
+        .split(['+', ':', ' ', '_'])
         .map(|s| s.trim().to_ascii_lowercase())
-        .any(|part| {
-            matches!(
-                part.as_str(),
-                "win" | "lwin" | "rwin" | "meta" | "super" | "cmd" | "osleft" | "osright" | "metaleft" | "metaright"
-            )
-        })
+        .any(|p| is_esc_token(&p))
+}
+
+/// Detects explicit `Ctrl` press/release step notations inside imported macros
+/// (e.g. `ctrl down`, `ctrl_down`, `keydown:lctrl`, `ctrl up`, `keyup:ctrl`).
+/// Returns `Some(true)` on Ctrl down, `Some(false)` on Ctrl up, or `None` otherwise.
+pub fn macro_step_ctrl_transition(raw: &str) -> Option<bool> {
+    let norm = raw.trim().to_ascii_lowercase();
+    let tokens: Vec<&str> = norm
+        .split(|c: char| matches!(c, ' ' | '_' | ':' | '(' | ')' | '+' | '-'))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let has_ctrl = tokens.iter().any(|&t| is_ctrl_token(t));
+    if !has_ctrl {
+        return None;
+    }
+    if tokens
+        .iter()
+        .any(|&t| matches!(t, "down" | "keydown" | "press" | "hold"))
+    {
+        return Some(true);
+    }
+    if tokens
+        .iter()
+        .any(|&t| matches!(t, "up" | "keyup" | "release"))
+    {
+        return Some(false);
+    }
+    None
 }
 
 pub fn validate_combo(combo: &str) -> Result<String, String> {

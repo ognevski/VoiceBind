@@ -124,7 +124,8 @@ export const BindsTab: React.FC<BindsTabProps> = ({
   const activeEngineStatus = catalog?.engines.find((e) => e.id === localEngine);
   const activePrecision: ModelPrecision =
     enginePrecisions?.[localEngine] === "fp32" ? "fp32" : "int8";
-  const isMultilingualLocal = sttMode === "local" && localEngine === "whisper";
+  const isMultilingualLocal =
+    sttMode === "local" && (localEngine === "whisper" || localEngine === "gigaam_v4");
   const missingLocalModel =
     recognitionPriority !== "sound_only" &&
     sttMode === "local" &&

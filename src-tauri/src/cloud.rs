@@ -390,6 +390,7 @@ impl SttEngine for DeepgramEngine {
                             sent_at: self.last_audio_sent,
                             wait_ms: None,
                             infer_ms: None,
+                            disable_global_guard: false,
                         });
                     }
 
@@ -423,6 +424,23 @@ impl SttEngine for DeepgramEngine {
             self.last_raw_text.clear();
             while self.evt_rx.try_recv().is_ok() {}
         }
+    }
+
+    fn flush_utterance(&mut self, session_gen: u64) -> Result<Vec<SttTranscript>, String> {
+        let had_speech = self.hangover_samples > 0 || !self.last_raw_text.is_empty();
+        self.pre_roll.clear();
+        self.hangover_samples = 0;
+        if !had_speech {
+            self.consumed_prefix_words = 0;
+            self.last_raw_text.clear();
+            self.last_emitted_text.clear();
+            self.last_audio_sent = None;
+            return Ok(Vec::new());
+        }
+        // Keep `active_gen = session_gen` and drain any queued transcript without clearing `evt_rx`
+        // so late replies for this released PTT session can still execute within TTL.
+        self.active_gen = session_gen;
+        self.process_chunk(&[], false, Instant::now())
     }
 
     fn update_config(&mut self, _settings: &AppSettings, _binds: &[BindEntry]) -> Result<(), String> {
@@ -622,6 +640,7 @@ impl GroqOpenAiEngine {
                                     sent_at: Some(started),
                                     wait_ms: None,
                                     infer_ms: Some(elapsed_ms),
+                                    disable_global_guard: false,
                                 },
                                 sent_at: started,
                                 generation: req_gen,
@@ -735,6 +754,22 @@ impl SttEngine for GroqOpenAiEngine {
         self.silence_samples = 0;
         self.local_reset_gen = self.ptt_generation.load(Ordering::Acquire);
         while self.evt_rx.try_recv().is_ok() {}
+    }
+
+    fn flush_utterance(&mut self, session_gen: u64) -> Result<Vec<SttTranscript>, String> {
+        let has_speech = self.in_speech && self.speech_buf.len() >= GROQ_MIN_SPEECH_SAMPLES;
+        self.pre_roll.clear();
+        if !has_speech {
+            self.speech_buf.clear();
+            self.in_speech = false;
+            self.silence_samples = 0;
+            return Ok(Vec::new());
+        }
+        // Tag the outgoing request with the released session's generation, then clear capture
+        // buffers immediately so nothing leaks into the next PTT press.
+        self.local_reset_gen = session_gen;
+        self.flush_utterance();
+        Ok(Vec::new())
     }
 
     fn update_config(&mut self, settings: &AppSettings, _binds: &[BindEntry]) -> Result<(), String> {

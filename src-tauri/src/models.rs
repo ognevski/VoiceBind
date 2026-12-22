@@ -103,6 +103,25 @@ enum ExtractKind {
 const SILERO_VAD_URL: &str =
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx";
 
+const GIGAAM_V4_INT8_FILES: &[(&str, &str)] = &[
+    (
+        "https://huggingface.co/Dmitriy-yiu/sherpa-onnx-nemo-transducer-punct-giga-am-v4-ru-en-2026-11-28/resolve/main/encoder.int8.onnx",
+        "encoder.int8.onnx",
+    ),
+    (
+        "https://huggingface.co/Dmitriy-yiu/sherpa-onnx-nemo-transducer-punct-giga-am-v4-ru-en-2026-11-28/resolve/main/decoder.onnx",
+        "decoder.onnx",
+    ),
+    (
+        "https://huggingface.co/Dmitriy-yiu/sherpa-onnx-nemo-transducer-punct-giga-am-v4-ru-en-2026-11-28/resolve/main/joiner.onnx",
+        "joiner.onnx",
+    ),
+    (
+        "https://huggingface.co/Dmitriy-yiu/sherpa-onnx-nemo-transducer-punct-giga-am-v4-ru-en-2026-11-28/resolve/main/tokens.txt",
+        "tokens.txt",
+    ),
+];
+
 const WHISPER_INT8_FILES: &[(&str, &str)] = &[
     (
         "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-encoder.int8.onnx",
@@ -140,12 +159,16 @@ pub fn supports_int8(engine: LocalEngineId, lang: &str) -> bool {
 }
 
 pub fn supports_fp32(engine: LocalEngineId, lang: &str) -> bool {
-    !(engine == LocalEngineId::GigaamParakeet && lang == "ru")
+    !((engine == LocalEngineId::GigaamParakeet && lang == "ru")
+        || engine == LocalEngineId::GigaAmV4)
 }
 
 pub fn effective_precision(engine: LocalEngineId, lang: &str, requested: &str) -> &'static str {
     if engine == LocalEngineId::Tone {
         return "fp32";
+    }
+    if engine == LocalEngineId::GigaAmV4 {
+        return "int8";
     }
     let norm = normalize_precision(requested);
     if norm == "fp32" && supports_fp32(engine, lang) {
@@ -164,6 +187,7 @@ fn approx_size_bytes(engine: LocalEngineId, lang: &str, precision: &str) -> u64 
         (LocalEngineId::GigaamParakeet, "ru", _) => 236_000_000,
         (LocalEngineId::GigaamParakeet, "en", "int8") => 140_000_000,
         (LocalEngineId::GigaamParakeet, "en", "fp32") => 477_000_000,
+        (LocalEngineId::GigaAmV4, "multi", _) => 247_400_177,
         (LocalEngineId::Tone, "ru", _) => 285_000_000,
         (LocalEngineId::Whisper, "multi", "int8") => 161_000_000,
         (LocalEngineId::Whisper, "multi", "fp32") => 292_000_000,
@@ -268,9 +292,11 @@ fn find_transducer_in_dir(dir: &Path, fp32: bool) -> Option<ResolvedTransducerFi
     }
     let files = dir_files(dir);
     let encoder = select_onnx(&files, "encoder", fp32)?;
-    let joiner = select_onnx(&files, "joiner", fp32)?;
+    let joiner = select_onnx(&files, "joiner", fp32)
+        // GigaAM v4 NeMo transducer ships FP32 `joiner.onnx` alongside `encoder.int8.onnx`
+        .or_else(|| select_onnx(&files, "joiner", true))?;
     let decoder = select_onnx(&files, "decoder", fp32)
-        // Russian streaming transducer ships `decoder.onnx` for both int8 & fp32
+        // Russian streaming transducer & GigaAM v4 ship FP32 `decoder.onnx` for both int8 & fp32
         .or_else(|| select_onnx(&files, "decoder", true))?;
     Some(ResolvedTransducerFiles {
         encoder,
@@ -355,6 +381,19 @@ pub fn resolve_transducer_files(
             return Some(found);
         }
     }
+    if engine == LocalEngineId::GigaAmV4 {
+        for root in model_roots {
+            for candidate in [
+                root.join("gigaam_v4").join("multi").join("int8"),
+                root.join("gigaam_v4").join("multi"),
+                root.join("gigaam_v4"),
+            ] {
+                if let Some(found) = find_transducer_in_dir(&candidate, false) {
+                    return Some(found);
+                }
+            }
+        }
+    }
     None
 }
 
@@ -409,6 +448,12 @@ pub fn is_slot_ready(
                     .is_some()
             }
         }
+        LocalEngineId::GigaAmV4 => {
+            lang == "multi"
+                && precision == "int8"
+                && resolve_transducer_files(app_data_dir, model_roots, engine, lang, precision)
+                    .is_some()
+        }
         LocalEngineId::Tone => {
             lang == "ru"
                 && precision == "fp32"
@@ -443,12 +488,20 @@ fn slot_disk_bytes(
 ) -> u64 {
     let primary = model_slot_dir(app_data_dir, engine, lang, precision);
     let primary_bytes = dir_size_bytes(&primary);
-    if primary_bytes > 0 || engine != LocalEngineId::Tone {
+    if primary_bytes > 0 {
         return primary_bytes;
     }
-    resolve_tone_files(app_data_dir, model_roots)
-        .and_then(|f| f.model.parent().map(dir_size_bytes))
-        .unwrap_or(0)
+    if engine == LocalEngineId::Tone {
+        return resolve_tone_files(app_data_dir, model_roots)
+            .and_then(|f| f.model.parent().map(dir_size_bytes))
+            .unwrap_or(0);
+    }
+    if engine == LocalEngineId::GigaAmV4 {
+        return resolve_transducer_files(app_data_dir, model_roots, engine, lang, precision)
+            .and_then(|f| f.encoder.parent().map(dir_size_bytes))
+            .unwrap_or(0);
+    }
+    0
 }
 
 pub fn build_models_catalog(
@@ -609,6 +662,9 @@ fn download_source_for(
             url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-ctc-giga-am-v2-russian-2025-04-19.tar.bz2",
             archive_name: "gigaam-v2-ru-int8.tar.bz2",
             kind: ExtractKind::GigaAmRu,
+        }),
+        (LocalEngineId::GigaAmV4, "multi", _) => Ok(DownloadSource::DirectFiles {
+            files: GIGAAM_V4_INT8_FILES,
         }),
         (LocalEngineId::Tone, "ru", _) => Ok(DownloadSource::TarBz2 {
             url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-t-one-russian-2025-09-08.tar.bz2",
@@ -1221,5 +1277,16 @@ mod tests {
         assert!(should_extract_entry("tokens.txt", ExtractKind::ToneRu));
         assert!(!should_extract_entry("test.wav", ExtractKind::ToneRu));
         assert_eq!(LocalEngineId::from_str("t_one"), Some(LocalEngineId::Tone));
+    }
+
+    #[test]
+    fn gigaam_v4_model_metadata_and_urls() {
+        assert_eq!(engine_languages(LocalEngineId::GigaAmV4), &["multi"]);
+        assert_eq!(effective_precision(LocalEngineId::GigaAmV4, "multi", "fp32"), "int8");
+        assert!(!supports_fp32(LocalEngineId::GigaAmV4, "multi"));
+        assert!(LocalEngineId::GigaAmV4.needs_vad());
+        assert!(LocalEngineId::GigaAmV4.is_multilingual());
+        assert_eq!(LocalEngineId::from_str("gigaam_v4"), Some(LocalEngineId::GigaAmV4));
+        assert_eq!(GIGAAM_V4_INT8_FILES.len(), 4);
     }
 }

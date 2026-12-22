@@ -45,8 +45,7 @@ const VOICE_LEVEL_INTERVAL: Duration = Duration::from_millis(40);
 const DIAGNOSTICS_INTERVAL: Duration = Duration::from_millis(500);
 const IDLE_POLL_TIMEOUT: Duration = Duration::from_millis(25);
 const KWS_SILENCE_FLUSH_MS: u64 = 120;
-const KWS_SILENCE_FLUSH_SAMPLES: usize =
-    (TARGET_SAMPLE_RATE as usize * KWS_SILENCE_FLUSH_MS as usize) / 1000; // 1_920 samples (120 ms)
+const KWS_MULTIWORD_SILENCE_FLUSH_MS: u64 = 230;
 const KWS_TAIL_PADDING_SAMPLES: usize = 12_800; // 0.8 s trailing silence at 16 kHz
 static KWS_TAIL_ZEROS: [f32; KWS_TAIL_PADDING_SAMPLES] = [0.0; KWS_TAIL_PADDING_SAMPLES];
 const TONE_SAMPLE_RATE: i32 = 8_000;
@@ -139,6 +138,9 @@ pub struct SttTranscript {
     pub wait_ms: Option<u64>,
     /// Optional raw inference duration.
     pub infer_ms: Option<u64>,
+    /// When `true`, skips the global 200 ms cross-bind guard (used by T-one partial streaming,
+    /// where deduplication is tracked per bind / word position instead).
+    pub disable_global_guard: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -173,6 +175,12 @@ pub trait SttEngine: Send {
     /// Advances a streaming partial matcher's consumed word prefix after matching `count` words
     /// from the emitted unconsumed suffix (used by T-one partial command matching).
     fn advance_consumed_words(&mut self, _count: usize) {}
+    /// Finalizes any accumulated utterance when PTT is released (tagging emitted transcripts
+    /// with `session_gen`) and immediately clears capture buffers so nothing leaks into the next press.
+    fn flush_utterance(&mut self, _session_gen: u64) -> Result<Vec<SttTranscript>, String> {
+        self.reset_stream();
+        Ok(Vec::new())
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -646,6 +654,7 @@ fn run_pipeline_loop(
     let mut active_capture: Option<(AudioCapture, AudioRingConsumer)> = None;
     let ptt_generation = Arc::new(AtomicU64::new(0));
     let mut prev_triggers_allowed = false;
+    let mut ptt_flush_drain_until: Option<Instant> = None;
 
     let store_context = |all_disabled: bool, en_folders: &HashSet<String>, p2: &Phase2Tracker, bs: &[BindEntry]| {
         let gen = next_gen.fetch_add(1, Ordering::Relaxed);
@@ -798,6 +807,8 @@ fn run_pipeline_loop(
                         }
                         is_listening = false;
                         listening_flag.store(false, Ordering::Relaxed);
+                        prev_triggers_allowed = false;
+                        ptt_flush_drain_until = None;
                         on_listening_change(false);
                         if ui_visible.load(Ordering::Relaxed) {
                             let _ = app.emit(
@@ -1051,20 +1062,74 @@ fn run_pipeline_loop(
         let ptt_suppressed = settings.discord_ptt_suppression
             && discord_ptt_down.load(Ordering::Relaxed);
         let triggers_allowed = hold_active && !ptt_suppressed;
-        if prev_triggers_allowed && !triggers_allowed {
-            // PTT released (or Discord PTT pressed): bump session generation and clear all
-            // unfinished VAD/decoder/cloud buffers so trailing audio never leaks into the next press.
-            let next_ptt_gen = ptt_generation.fetch_add(1, Ordering::AcqRel) + 1;
-            eprintln!("[VoiceBind][ptt] Session ended -> generation={next_ptt_gen}; flushing unfinished buffers");
-            if let Some(eng) = engine.as_mut() {
-                eng.reset_stream();
+        if is_listening {
+            if !prev_triggers_allowed && triggers_allowed {
+                // PTT pressed (or Discord PTT released): start a fresh session generation and clear
+                // any leftover capture/decoder buffers so stale audio never leaks into this press.
+                let next_ptt_gen = ptt_generation.fetch_add(1, Ordering::AcqRel) + 1;
+                eprintln!("[VoiceBind][ptt] Session started -> generation={next_ptt_gen}");
+                ptt_flush_drain_until = None;
+                if let Some(eng) = engine.as_mut() {
+                    eng.reset_stream();
+                }
+                sound_engine.reset_stream();
+                denoiser.reset();
+                sound_claimed_until = None;
+                speech_sound_suppress_until = None;
+            } else if prev_triggers_allowed && !triggers_allowed {
+                // PTT released (or Discord PTT pressed): flush the accumulated phrase tagged with
+                // THIS session's generation (without bumping ptt_generation!), then clear capture buffers.
+                let session_gen = ptt_generation.load(Ordering::Acquire);
+                eprintln!("[VoiceBind][ptt] Session released -> flushing generation={session_gen}");
+                if settings.recognition_priority.speech_enabled() {
+                    if let Some(eng) = engine.as_mut() {
+                        let ctx = context.load();
+                        match eng.flush_utterance(session_gen) {
+                            Ok(transcripts) if !transcripts.is_empty() => {
+                                let (_, p2_chg) = handle_transcripts(
+                                    &app,
+                                    eng.as_mut(),
+                                    &mut matcher,
+                                    &mut last_any_trigger_time,
+                                    &key_executor,
+                                    &settings,
+                                    &folders,
+                                    &ctx,
+                                    &mut phase2,
+                                    &ui_visible,
+                                    false,
+                                    true,
+                                    session_gen,
+                                    transcripts,
+                                );
+                                if p2_chg {
+                                    store_context(
+                                        settings.all_binds_disabled,
+                                        &enabled_folders,
+                                        &phase2,
+                                        &binds,
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                engine_error = Some(err);
+                                pending_status_emit = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if settings.stt_mode != SttMode::Local {
+                        ptt_flush_drain_until =
+                            Some(Instant::now() + Duration::from_millis(CLOUD_RESPONSE_TTL_MS));
+                    }
+                }
+                sound_engine.reset_stream();
+                denoiser.reset();
+                sound_claimed_until = None;
+                speech_sound_suppress_until = None;
             }
-            sound_engine.reset_stream();
-            denoiser.reset();
-            sound_claimed_until = None;
-            speech_sound_suppress_until = None;
+            prev_triggers_allowed = triggers_allowed;
         }
-        prev_triggers_allowed = triggers_allowed;
         let current_ptt_gen = ptt_generation.load(Ordering::Acquire);
 
         if is_listening {
@@ -1102,6 +1167,8 @@ fn run_pipeline_loop(
                         denoiser.reset();
                         is_listening = false;
                         listening_flag.store(false, Ordering::Relaxed);
+                        prev_triggers_allowed = false;
+                        ptt_flush_drain_until = None;
                         on_listening_change(false);
                         engine_error = Some(err);
                         pending_status_emit = true;
@@ -1215,6 +1282,7 @@ fn run_pipeline_loop(
                                             &mut phase2,
                                             &ui_visible,
                                             triggers_allowed,
+                                            false,
                                             current_ptt_gen,
                                             transcripts,
                                         );
@@ -1331,8 +1399,13 @@ fn run_pipeline_loop(
             if phase2.expire_due(&app, &folders) {
                 store_context(settings.all_binds_disabled, &enabled_folders, &phase2, &binds);
             }
+            let cloud_flush_active = ptt_flush_drain_until
+                .map_or(false, |dl| Instant::now() < dl);
+            if !cloud_flush_active {
+                ptt_flush_drain_until = None;
+            }
             if is_listening
-                && triggers_allowed
+                && (triggers_allowed || cloud_flush_active)
                 && settings.recognition_priority.speech_enabled()
                 && settings.stt_mode != SttMode::Local
             {
@@ -1355,6 +1428,7 @@ fn run_pipeline_loop(
                                     &mut phase2,
                                     &ui_visible,
                                     triggers_allowed,
+                                    cloud_flush_active,
                                     current_ptt_gen,
                                     transcripts,
                                 );
@@ -1410,7 +1484,8 @@ fn run_pipeline_loop(
                     match settings.local_engine {
                         LocalEngineId::Kws => "Fast Words (KWS)".to_string(),
                         LocalEngineId::Tone => "T-one (RU Streaming · 8 kHz)".to_string(),
-                        LocalEngineId::GigaamParakeet => "Accurate (GigaAM / Parakeet)".to_string(),
+                        LocalEngineId::GigaamParakeet => "Accurate (GigaAM v2 / Parakeet)".to_string(),
+                        LocalEngineId::GigaAmV4 => "GigaAM v4 (RU+EN)".to_string(),
                         LocalEngineId::Whisper => "Whisper Base".to_string(),
                     }
                 } else {
@@ -1477,6 +1552,7 @@ fn handle_transcripts(
     phase2: &mut Phase2Tracker,
     ui_visible: &AtomicBool,
     triggers_allowed: bool,
+    allow_post_release: bool,
     current_ptt_gen: u64,
     transcripts: Vec<SttTranscript>,
 ) -> (bool, bool) {
@@ -1491,10 +1567,10 @@ fn handle_transcripts(
 
     // Hot path first: match and enqueue ALL keypresses/macros before any IPC or stderr I/O.
     for tr in transcripts {
-        if !triggers_allowed {
+        if !triggers_allowed && !(allow_post_release && tr.ptt_gen == Some(current_ptt_gen)) {
             eprintln!(
-                "[VoiceBind][ptt] Dropped transcript \"{}\" because PTT is inactive",
-                tr.text
+                "[VoiceBind][ptt] Dropped transcript \"{}\" because PTT is inactive (tr_gen={:?}, cur_gen={current_ptt_gen})",
+                tr.text, tr.ptt_gen
             );
             continue;
         }
@@ -1555,7 +1631,7 @@ fn handle_transcripts(
                 // Evaluate global speech guard ONCE per transcript so multiple distinct commands
                 // in the same phrase (e.g. «прыжок перезарядка») never block one another.
                 let speech_guard_ms = settings.cooldown_ms.min(GLOBAL_SPEECH_GUARD_MS);
-                let within_global = tr.span.is_none()
+                let within_global = should_apply_global_speech_guard(&tr)
                     && speech_guard_ms > 0
                     && last_any_trigger_time
                         .map_or(false, |t| t.elapsed() < Duration::from_millis(speech_guard_ms));
@@ -1756,6 +1832,7 @@ fn default_local_engine_label(engine: LocalEngineId, lang: Language) -> &'static
             Language::Ru => "GigaAM v2",
             Language::En => "Parakeet TDT",
         },
+        LocalEngineId::GigaAmV4 => "GigaAM v4",
         LocalEngineId::Whisper => "Whisper Base",
     }
 }
@@ -1820,7 +1897,7 @@ fn build_local_engine(
             model_roots,
             settings,
         )?)),
-        LocalEngineId::GigaamParakeet | LocalEngineId::Whisper => {
+        LocalEngineId::GigaamParakeet | LocalEngineId::GigaAmV4 | LocalEngineId::Whisper => {
             Ok(Box::new(LocalVadOfflineEngine::new(
                 app_data_dir,
                 model_roots,
@@ -1843,6 +1920,25 @@ fn missing_model_msg(ui_en: bool, title: &str, lang: &str, precision: &str) -> S
 // 1. Keyword Spotter Engine (KWS + Auto-generated keywords.txt)
 // ============================================================================
 
+pub(crate) fn select_kws_silence_flush_ms(keywords_buf: &str) -> u64 {
+    let has_multiword = keywords_buf.lines().any(|line| {
+        if let Some(tag_pos) = line.rfind('@') {
+            return line[tag_pos + 1..].trim().contains('_');
+        }
+        false
+    });
+    if has_multiword {
+        KWS_MULTIWORD_SILENCE_FLUSH_MS
+    } else {
+        KWS_SILENCE_FLUSH_MS
+    }
+}
+
+#[inline]
+pub(crate) fn should_apply_global_speech_guard(tr: &SttTranscript) -> bool {
+    tr.span.is_none() && !tr.disable_global_guard
+}
+
 struct LocalKwsEngine {
     files: ResolvedTransducerFiles,
     vocab: TokenVocabulary,
@@ -1850,6 +1946,8 @@ struct LocalKwsEngine {
     language: Language,
     keywords_score: f32,
     keywords_buf: String,
+    silence_flush_ms: u64,
+    silence_flush_samples: usize,
     pre_roll: VecDeque<Vec<f32>>,
     hangover_chunks: usize,
     speech_started_at: Option<Instant>,
@@ -1884,6 +1982,12 @@ impl LocalKwsEngine {
 
         let vocab = TokenVocabulary::load(&files.tokens)?;
         let keywords_buf = build_kws_keywords_buf(&vocab, settings.language, binds, settings.hotwords_score);
+        let silence_flush_ms = select_kws_silence_flush_ms(&keywords_buf);
+        let silence_flush_samples =
+            (TARGET_SAMPLE_RATE as usize * silence_flush_ms as usize) / 1000;
+        eprintln!(
+            "[VoiceBind][kws] Silence flush threshold: {silence_flush_ms} ms ({silence_flush_samples} samples)"
+        );
 
         let spotter = if keywords_buf.trim().is_empty() {
             None
@@ -1900,6 +2004,8 @@ impl LocalKwsEngine {
             language: settings.language,
             keywords_score: settings.hotwords_score,
             keywords_buf,
+            silence_flush_ms,
+            silence_flush_samples,
             pre_roll: VecDeque::with_capacity(2),
             hangover_chunks: 0,
             speech_started_at: None,
@@ -2026,15 +2132,15 @@ impl SttEngine for LocalKwsEngine {
                         sent_at: None,
                         wait_ms: Some(wait_ms),
                         infer_ms: Some(infer_ms),
+                        disable_global_guard: false,
                     }]);
                 }
             }
 
-            // One-shot silence flush: once silence reaches KWS_SILENCE_FLUSH_MS (120 ms) after
-            // active speech, push 0.8 s (12,800 zero samples) once to force out final syllables.
+            // One-shot silence flush: adaptive threshold (120 ms single-word / 230 ms multi-word).
             if self.has_active_speech
                 && !self.flushed
-                && self.silence_samples >= KWS_SILENCE_FLUSH_SAMPLES
+                && self.silence_samples >= self.silence_flush_samples
             {
                 let t_flush = Instant::now();
                 let last_active = self.last_active_at.take();
@@ -2083,12 +2189,13 @@ impl SttEngine for LocalKwsEngine {
                         sent_at: None,
                         wait_ms: Some(wait_ms),
                         infer_ms: Some(infer_ms),
+                        disable_global_guard: false,
                     }]);
                 }
             }
         } else if self.has_active_speech
             && !self.flushed
-            && self.silence_samples >= KWS_SILENCE_FLUSH_SAMPLES
+            && self.silence_samples >= self.silence_flush_samples
         {
             self.has_active_speech = false;
             self.silence_samples = 0;
@@ -2122,8 +2229,17 @@ impl SttEngine for LocalKwsEngine {
             return Ok(());
         }
         let ui_en = settings.ui_language.as_deref() == Some("en");
+        let next_flush_ms = select_kws_silence_flush_ms(&next_buf);
+        let next_flush_samples = (TARGET_SAMPLE_RATE as usize * next_flush_ms as usize) / 1000;
+        if next_flush_ms != self.silence_flush_ms {
+            eprintln!(
+                "[VoiceBind][kws] Silence flush threshold updated: {next_flush_ms} ms ({next_flush_samples} samples)"
+            );
+        }
         self.keywords_buf = next_buf;
         self.keywords_score = settings.hotwords_score;
+        self.silence_flush_ms = next_flush_ms;
+        self.silence_flush_samples = next_flush_samples;
         self.spotter = if self.keywords_buf.trim().is_empty() {
             None
         } else {
@@ -2144,6 +2260,59 @@ impl SttEngine for LocalKwsEngine {
         self.last_active_end_sample = self.total_samples_fed;
         self.hangover_chunks = 0;
         Ok(())
+    }
+
+    fn flush_utterance(&mut self, session_gen: u64) -> Result<Vec<SttTranscript>, String> {
+        if !self.has_active_speech {
+            self.reset_stream();
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        if let Some((spotter, stream)) = self.spotter.as_ref() {
+            let t_flush = Instant::now();
+            let last_active = self.last_active_at;
+            let started_at = self.speech_started_at;
+            let start_sample = self.span_start_sample;
+            let end_sample = self
+                .last_active_end_sample
+                .max(start_sample.saturating_add(1))
+                .min(self.total_samples_fed);
+            stream.accept_waveform(16000, &KWS_TAIL_ZEROS);
+            while spotter.is_ready(stream) {
+                spotter.decode(stream);
+            }
+            let flushed_text = spotter
+                .get_result(stream)
+                .map(|r| clean_kws_keyword(&r.keyword))
+                .unwrap_or_default();
+            if !flushed_text.is_empty() {
+                let infer_ms = t_flush.elapsed().as_millis() as u64;
+                let wait_ms = last_active
+                    .map(|t| t_flush.saturating_duration_since(t).as_millis() as u64)
+                    .unwrap_or(0);
+                let total_ms = last_active
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(infer_ms);
+                let utterance_ms = started_at.map(|t| t.elapsed().as_millis() as u64);
+                out.push(SttTranscript {
+                    text: flushed_text,
+                    is_final: true,
+                    latency_ms: total_ms,
+                    utterance_ms,
+                    should_reset_on_match: false,
+                    span: Some((start_sample, end_sample)),
+                    ptt_gen: Some(session_gen),
+                    sent_at: None,
+                    wait_ms: Some(wait_ms),
+                    infer_ms: Some(infer_ms),
+                    disable_global_guard: false,
+                });
+            }
+        }
+        self.reset_stream();
+        self.span_start_sample = self.total_samples_fed;
+        self.last_active_end_sample = self.total_samples_fed;
+        Ok(out)
     }
 }
 
@@ -2307,7 +2476,9 @@ impl LocalToneEngine {
     }
 
     fn reset_utterance_state(&mut self) {
-        self.recognizer.reset(&self.stream);
+        // Recreate stream instead of `reset()` because `sherpa-onnx 2.0.4` forbids
+        // `AcceptWaveform` on a T-one stream after `input_finished()`.
+        self.stream = self.recognizer.create_stream();
         self.resampler.reset();
         self.speech_started_at = None;
         self.has_active_speech = false;
@@ -2402,6 +2573,7 @@ impl SttEngine for LocalToneEngine {
                     sent_at: None,
                     wait_ms: Some(wait_ms),
                     infer_ms: Some(infer_ms),
+                    disable_global_guard: true,
                 });
             }
         }
@@ -2456,6 +2628,7 @@ impl SttEngine for LocalToneEngine {
                         sent_at: None,
                         wait_ms: Some(wait_ms),
                         infer_ms: Some(infer_ms),
+                        disable_global_guard: true,
                     });
                 }
             }
@@ -2486,6 +2659,63 @@ impl SttEngine for LocalToneEngine {
         self.consumed_word_prefix = self.consumed_word_prefix.saturating_add(count);
         self.last_emitted_suffix.clear();
     }
+
+    fn flush_utterance(&mut self, session_gen: u64) -> Result<Vec<SttTranscript>, String> {
+        if !self.has_active_speech {
+            self.reset_utterance_state();
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let t_flush = Instant::now();
+        let last_active = self.last_active_at;
+        let started_at = self.speech_started_at;
+        let tail_res = self.resampler.resample(&[], true);
+        if !tail_res.is_empty() {
+            self.stream.accept_waveform(TONE_SAMPLE_RATE, &tail_res);
+        }
+        self.stream
+            .accept_waveform(TONE_SAMPLE_RATE, &TONE_TAIL_ZEROS_8K);
+        self.stream.input_finished();
+        while self.recognizer.is_ready(&self.stream) {
+            self.recognizer.decode(&self.stream);
+        }
+        let final_text = self
+            .recognizer
+            .get_result(&self.stream)
+            .map(|r| clean_offline_transcript(&r.text))
+            .unwrap_or_default();
+        if !final_text.is_empty() {
+            let norm = normalize_text(&final_text);
+            let (suffix, next_consumed) =
+                unconsumed_suffix_from(&norm, self.consumed_word_prefix);
+            self.consumed_word_prefix = next_consumed;
+            if !suffix.is_empty() && suffix != self.last_emitted_suffix {
+                let infer_ms = t_flush.elapsed().as_millis() as u64;
+                let wait_ms = last_active
+                    .map(|t| t_flush.saturating_duration_since(t).as_millis() as u64)
+                    .unwrap_or(0);
+                let total_ms = last_active
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(infer_ms);
+                let utterance_ms = started_at.map(|t| t.elapsed().as_millis() as u64);
+                out.push(SttTranscript {
+                    text: suffix,
+                    is_final: true,
+                    latency_ms: total_ms,
+                    utterance_ms,
+                    should_reset_on_match: false,
+                    span: None,
+                    ptt_gen: Some(session_gen),
+                    sent_at: None,
+                    wait_ms: Some(wait_ms),
+                    infer_ms: Some(infer_ms),
+                    disable_global_guard: true,
+                });
+            }
+        }
+        self.reset_utterance_state();
+        Ok(out)
+    }
 }
 
 // ============================================================================
@@ -2505,6 +2735,7 @@ struct LocalVadOfflineEngine {
     hangover_samples: usize,
     hangover_limit_samples: usize,
     speech_started_at: Option<Instant>,
+    last_active_at: Option<Instant>,
 }
 
 impl LocalVadOfflineEngine {
@@ -2563,6 +2794,7 @@ impl LocalVadOfflineEngine {
             hangover_samples: 0,
             hangover_limit_samples,
             speech_started_at: None,
+            last_active_at: None,
         })
     }
 
@@ -2620,6 +2852,25 @@ impl LocalVadOfflineEngine {
                     cfg.model_config.tokens = Some(files.tokens.to_string_lossy().to_string());
                 }
             },
+            LocalEngineId::GigaAmV4 => {
+                let files: ResolvedTransducerFiles = resolve_transducer_files(
+                    app_data_dir,
+                    model_roots,
+                    LocalEngineId::GigaAmV4,
+                    "multi",
+                    "int8",
+                )
+                .ok_or_else(|| missing_model_msg(ui_en, "GigaAM v4", "RU+EN", "int8"))?;
+
+                cfg.feat_config.feature_dim = 64;
+                cfg.model_config.transducer = OfflineTransducerModelConfig {
+                    encoder: Some(files.encoder.to_string_lossy().to_string()),
+                    decoder: Some(files.decoder.to_string_lossy().to_string()),
+                    joiner: Some(files.joiner.to_string_lossy().to_string()),
+                };
+                cfg.model_config.model_type = Some("nemo_transducer".to_string());
+                cfg.model_config.tokens = Some(files.tokens.to_string_lossy().to_string());
+            }
             LocalEngineId::Whisper => {
                 let files: ResolvedWhisperFiles =
                     resolve_whisper_files(app_data_dir, model_roots, prec)
@@ -2702,6 +2953,7 @@ impl SttEngine for LocalVadOfflineEngine {
                 self.speech_started_at = Some(captured_at);
             }
             self.hangover_samples = self.hangover_limit_samples;
+            self.last_active_at = Some(captured_at);
             self.pending_pcm.extend_from_slice(samples_16k);
             self.feed_vad_windows();
         } else if self.hangover_samples > 0 {
@@ -2737,6 +2989,9 @@ impl SttEngine for LocalVadOfflineEngine {
                         let clean = clean_offline_transcript(&res.text);
                         if !clean.is_empty() {
                             let latency_ms = t0.elapsed().as_millis() as u64;
+                            let wait_ms = self
+                                .last_active_at
+                                .map(|t| t0.saturating_duration_since(t).as_millis() as u64);
                             let seg_ms = (seg_samples.len() as u64 * 1000) / 16_000;
                             transcripts.push(SttTranscript {
                                 text: clean,
@@ -2747,8 +3002,9 @@ impl SttEngine for LocalVadOfflineEngine {
                                 span: None,
                                 ptt_gen: None,
                                 sent_at: None,
-                                wait_ms: None,
+                                wait_ms,
                                 infer_ms: Some(latency_ms),
+                                disable_global_guard: false,
                             });
                         }
                     }
@@ -2771,6 +3027,69 @@ impl SttEngine for LocalVadOfflineEngine {
         self.pre_roll.clear();
         self.hangover_samples = 0;
         self.speech_started_at = None;
+        self.last_active_at = None;
+    }
+
+    fn flush_utterance(&mut self, session_gen: u64) -> Result<Vec<SttTranscript>, String> {
+        let has_speech = self.speech_started_at.is_some()
+            || self.vad.detected()
+            || !self.vad.is_empty()
+            || self.hangover_samples > 0;
+        if !has_speech {
+            self.reset_stream();
+            return Ok(Vec::new());
+        }
+
+        if !self.pending_pcm.is_empty() {
+            let rem = self.pending_pcm.len() % VAD_WINDOW_SIZE;
+            if rem > 0 {
+                let pad = VAD_WINDOW_SIZE - rem;
+                self.pending_pcm
+                    .resize(self.pending_pcm.len() + pad, 0.0);
+            }
+            self.feed_vad_windows();
+        }
+        self.vad.flush();
+
+        let mut transcripts = Vec::new();
+        while !self.vad.is_empty() {
+            if let Some(seg) = self.vad.front() {
+                let seg_samples = seg.samples();
+                if !seg_samples.is_empty() {
+                    let t0 = Instant::now();
+                    let stream = self.recognizer.create_stream();
+                    stream.accept_waveform(16000, seg_samples);
+                    self.recognizer.decode(&stream);
+                    if let Some(res) = stream.get_result() {
+                        let clean = clean_offline_transcript(&res.text);
+                        if !clean.is_empty() {
+                            let latency_ms = t0.elapsed().as_millis() as u64;
+                            let wait_ms = self
+                                .last_active_at
+                                .map(|t| t0.saturating_duration_since(t).as_millis() as u64);
+                            let seg_ms = (seg_samples.len() as u64 * 1000) / 16_000;
+                            transcripts.push(SttTranscript {
+                                text: clean,
+                                is_final: true,
+                                latency_ms,
+                                utterance_ms: Some(seg_ms),
+                                should_reset_on_match: false,
+                                span: None,
+                                ptt_gen: Some(session_gen),
+                                sent_at: None,
+                                wait_ms,
+                                infer_ms: Some(latency_ms),
+                                disable_global_guard: false,
+                            });
+                        }
+                    }
+                }
+            }
+            self.vad.pop();
+        }
+
+        self.reset_stream();
+        Ok(transcripts)
     }
 
     fn update_config(&mut self, settings: &AppSettings, _binds: &[BindEntry]) -> Result<(), String> {
@@ -3288,21 +3607,32 @@ impl BindMatcher {
                 outcomes.push(MatchOutcome::Duplicate(cand.matched));
                 continue;
             }
-            let base_cd = self
-                .compiled
-                .iter()
-                .find(|b| b.bind_id == cand.matched.bind_id)
-                .and_then(|b| b.cooldown_ms)
-                .unwrap_or(settings.cooldown_ms);
+            let base_cd = if span.is_some() {
+                // In KWS (interval-aware streaming mode), apply wall-clock cooldown ONLY
+                // when explicitly set (> 0) on the specific bind; never impose the global 400 ms default.
+                self.compiled
+                    .iter()
+                    .find(|b| b.bind_id == cand.matched.bind_id)
+                    .and_then(|b| b.cooldown_ms)
+                    .unwrap_or(0)
+            } else {
+                self.compiled
+                    .iter()
+                    .find(|b| b.bind_id == cand.matched.bind_id)
+                    .and_then(|b| b.cooldown_ms)
+                    .unwrap_or(settings.cooldown_ms)
+            };
             let cooldown_ms = if cand.matched.action_type == ActionType::Launch {
                 base_cd.max(MIN_LAUNCH_COOLDOWN_MS)
             } else {
                 base_cd
             };
-            self.cooldowns.insert(
-                cand.matched.bind_id.clone(),
-                now + Duration::from_millis(cooldown_ms),
-            );
+            if cooldown_ms > 0 {
+                self.cooldowns.insert(
+                    cand.matched.bind_id.clone(),
+                    now + Duration::from_millis(cooldown_ms),
+                );
+            }
             if let Some(sp) = span {
                 self.last_accepted_spans
                     .insert(cand.matched.bind_id.clone(), sp);
@@ -3728,33 +4058,36 @@ mod tests {
         }];
         let enabled: HashSet<String> = [DEFAULT_FOLDER_ID.to_string()].into_iter().collect();
         let p2: HashSet<String> = HashSet::new();
-        let mut matcher = BindMatcher::new(&binds);
 
-        // With cooldown_ms = Some(500), KWS enforces wall-clock cooldown even on non-overlapping spans.
+        // 1. Without explicit per-bind cooldown (cooldown_ms = None) even when global default is 400 ms:
+        //    KWS allows non-overlapping back-to-back repeats ("бласт бласт") and blocks overlapping spans.
+        let mut settings_global_cd = AppSettings::default();
+        settings_global_cd.cooldown_ms = 400;
+        let mut no_explicit_cd_binds = binds.clone();
+        no_explicit_cd_binds[0].cooldown_ms = None;
+        let mut no_cd_matcher = BindMatcher::new(&no_explicit_cd_binds);
         assert!(matches!(
-            matcher.match_text_with_span("бласт", &settings, &enabled, &p2, Some((0, 4800))),
+            no_cd_matcher.match_text_with_span("бласт", &settings_global_cd, &enabled, &p2, Some((0, 4800))),
             Some(MatchOutcome::Accepted(_))
         ));
         assert!(matches!(
-            matcher.match_text_with_span("бласт", &settings, &enabled, &p2, Some((4800, 9600))),
-            Some(MatchOutcome::Duplicate(_))
-        ));
-
-        // With cooldown_ms = Some(0), overlapping repeats remain DUPLICATE while adjacent repeats ACCEPT.
-        let mut no_cd_binds = binds.clone();
-        no_cd_binds[0].cooldown_ms = Some(0);
-        let mut no_cd_matcher = BindMatcher::new(&no_cd_binds);
-        assert!(matches!(
-            no_cd_matcher.match_text_with_span("бласт", &settings, &enabled, &p2, Some((0, 4800))),
-            Some(MatchOutcome::Accepted(_))
-        ));
-        assert!(matches!(
-            no_cd_matcher.match_text_with_span("бласт", &settings, &enabled, &p2, Some((3200, 6400))),
+            no_cd_matcher.match_text_with_span("бласт", &settings_global_cd, &enabled, &p2, Some((3200, 6400))),
             Some(MatchOutcome::Duplicate(_))
         ));
         assert!(matches!(
-            no_cd_matcher.match_text_with_span("бласт", &settings, &enabled, &p2, Some((4800, 9600))),
+            no_cd_matcher.match_text_with_span("бласт", &settings_global_cd, &enabled, &p2, Some((4800, 9600))),
             Some(MatchOutcome::Accepted(_))
+        ));
+
+        // 2. With explicit per-bind cooldown_ms = Some(500), KWS fires once and marks repeat DUPLICATE.
+        let mut explicit_cd_matcher = BindMatcher::new(&binds);
+        assert!(matches!(
+            explicit_cd_matcher.match_text_with_span("бласт", &settings_global_cd, &enabled, &p2, Some((0, 4800))),
+            Some(MatchOutcome::Accepted(_))
+        ));
+        assert!(matches!(
+            explicit_cd_matcher.match_text_with_span("бласт", &settings_global_cd, &enabled, &p2, Some((4800, 9600))),
+            Some(MatchOutcome::Duplicate(_))
         ));
     }
 
@@ -3867,6 +4200,82 @@ mod tests {
         };
         let rec = LocalToneEngine::create_recognizer(&files, true);
         assert!(rec.is_ok(), "T-one recognizer must initialize cleanly: {:?}", rec.err());
+    }
+
+    #[test]
+    fn kws_selects_adaptive_silence_flush_threshold() {
+        let single_word_buf = "▁прыж ок :2.00 #0.25 @прыжок\n▁хил :2.00 #0.25 @хил";
+        assert_eq!(select_kws_silence_flush_ms(single_word_buf), 120);
+
+        let multi_word_buf = "▁прыж ок :2.00 #0.25 @прыжок\n▁открой ▁карту :2.00 #0.25 @открой_карту";
+        assert_eq!(select_kws_silence_flush_ms(multi_word_buf), 230);
+    }
+
+    #[test]
+    fn tone_back_to_back_commands_within_200ms_both_fire() {
+        let mut settings = AppSettings::default();
+        settings.language = Language::Ru;
+        settings.cooldown_ms = 400;
+        let mk = |id: &str, phrase: &str, key: &str| BindEntry {
+            id: id.into(),
+            trigger_type: TriggerType::Speech,
+            phrases: vec![phrase.into()],
+            key: key.into(),
+            enabled: true,
+            language: BindLanguage::Ru,
+            cooldown_ms: None,
+            hold_duration_ms: None,
+            sound_samples: Vec::new(),
+            sound_threshold: None,
+            threshold: None,
+            action_type: ActionType::Key,
+            launch_target: None,
+            macro_steps: None,
+            folder_id: Some(DEFAULT_FOLDER_ID.into()),
+            triggers_phase2: false,
+            phase_scope: PhaseScope::Both,
+            phase2_phrases: None,
+        };
+        let binds = vec![mk("jump", "прыжок", "space"), mk("reload", "перезарядка", "r")];
+        let enabled: HashSet<String> = [DEFAULT_FOLDER_ID.to_string()].into_iter().collect();
+        let p2: HashSet<String> = HashSet::new();
+        let mut matcher = BindMatcher::new(&binds);
+
+        let tone_tr = |text: &str| SttTranscript {
+            text: text.to_string(),
+            is_final: false,
+            latency_ms: 50,
+            utterance_ms: Some(150),
+            should_reset_on_match: false,
+            span: None,
+            ptt_gen: None,
+            sent_at: None,
+            wait_ms: Some(0),
+            infer_ms: Some(50),
+            disable_global_guard: true,
+        };
+
+        // 1. T-one emits partial "прыжок" -> global 200 ms guard MUST be bypassed.
+        let mut consumed = 0usize;
+        let tr1 = tone_tr(&unconsumed_suffix_from("прыжок", consumed).0);
+        assert!(!should_apply_global_speech_guard(&tr1));
+        let (o1, end1) = matcher.match_all_text_with_span_and_end(&tr1.text, &settings, &enabled, &p2, None);
+        assert!(matches!(o1.as_slice(), [MatchOutcome::Accepted(m)] if m.bind_id == "jump"));
+        consumed += end1;
+
+        // 2. < 200 ms later, partial updates to "прыжок перезарядка" -> only suffix "перезарядка"
+        //    is checked, and global guard does NOT suppress it.
+        let (s2, c2) = unconsumed_suffix_from("прыжок перезарядка", consumed);
+        consumed = c2;
+        let tr2 = tone_tr(&s2);
+        assert!(!should_apply_global_speech_guard(&tr2));
+        let (o2, end2) = matcher.match_all_text_with_span_and_end(&tr2.text, &settings, &enabled, &p2, None);
+        assert!(matches!(o2.as_slice(), [MatchOutcome::Accepted(m)] if m.bind_id == "reload"));
+        consumed += end2;
+
+        // 3. Repeated partial update "прыжок перезарядка" produces empty suffix (no duplicate fire).
+        let (s3, _) = unconsumed_suffix_from("прыжок перезарядка", consumed);
+        assert!(s3.is_empty());
     }
 }
 

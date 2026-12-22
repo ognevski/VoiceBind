@@ -4,11 +4,15 @@
     для русского (ru) и английского (en) языков в src-tauri\models\ru и src-tauri\models\en.
     С флагом -IncludeTone (или -ToneOnly) дополнительно загружает русскую потоковую модель T-one
     в src-tauri\models\t_one\ru\fp32.
+    С флагом -IncludeGigaAmV4 (или -GigaAmV4Only) загружает мультиязычную GigaAM v4 (RU+EN, INT8)
+    в src-tauri\models\gigaam_v4\multi\int8.
 #>
 
 param(
     [switch]$IncludeTone,
-    [switch]$ToneOnly
+    [switch]$ToneOnly,
+    [switch]$IncludeGigaAmV4,
+    [switch]$GigaAmV4Only
 )
 
 $ErrorActionPreference = "Stop"
@@ -18,7 +22,7 @@ $ModelsRoot = Join-Path $RootDir "src-tauri\models"
 $TempDir = Join-Path $env:TEMP "voicebind_models_dl"
 
 $Models = @()
-if (-not $ToneOnly) {
+if (-not $ToneOnly -and -not $GigaAmV4Only) {
     $Models += @(
         @{
             Lang      = "ru"
@@ -47,6 +51,22 @@ if ($IncludeTone -or $ToneOnly) {
         }
     )
 }
+if ($IncludeGigaAmV4 -or $GigaAmV4Only) {
+    $Models += @(
+        @{
+            Lang      = "ru+en (GigaAM v4)"
+            TargetRel = "gigaam_v4\multi\int8"
+            Kind      = "direct_gigaam_v4"
+            Name      = "sherpa-onnx-nemo-transducer-punct-giga-am-v4-ru-en-2026-11-28"
+            Files     = @(
+                @{ Name = "encoder.int8.onnx"; Url = "https://huggingface.co/Dmitriy-yiu/sherpa-onnx-nemo-transducer-punct-giga-am-v4-ru-en-2026-11-28/resolve/main/encoder.int8.onnx" },
+                @{ Name = "decoder.onnx";      Url = "https://huggingface.co/Dmitriy-yiu/sherpa-onnx-nemo-transducer-punct-giga-am-v4-ru-en-2026-11-28/resolve/main/decoder.onnx" },
+                @{ Name = "joiner.onnx";       Url = "https://huggingface.co/Dmitriy-yiu/sherpa-onnx-nemo-transducer-punct-giga-am-v4-ru-en-2026-11-28/resolve/main/joiner.onnx" },
+                @{ Name = "tokens.txt";        Url = "https://huggingface.co/Dmitriy-yiu/sherpa-onnx-nemo-transducer-punct-giga-am-v4-ru-en-2026-11-28/resolve/main/tokens.txt" }
+            )
+        }
+    )
+}
 
 if (-not (Get-Command tar.exe -ErrorAction SilentlyContinue)) {
     throw "Не найдена встроенная утилита tar.exe (требуется Windows 10 1803+ или Windows 11)."
@@ -72,6 +92,30 @@ try {
             Remove-Item -Recurse -Force $targetDir
         }
         New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+
+        if ($m.Kind -eq "direct_gigaam_v4") {
+            foreach ($df in $m.Files) {
+                $destFile = Join-Path $targetDir $df.Name
+                Write-Host "  -> $($df.Name)" -ForegroundColor DarkCyan
+                if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+                    & curl.exe -L --fail --retry 3 -o $destFile $df.Url
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Ошибка скачивания $($df.Url) через curl.exe (код $LASTEXITCODE)"
+                    }
+                } else {
+                    Invoke-WebRequest -Uri $df.Url -OutFile $destFile -UseBasicParsing
+                }
+            }
+            $encOk = Test-Path (Join-Path $targetDir "encoder.int8.onnx")
+            $decOk = Test-Path (Join-Path $targetDir "decoder.onnx")
+            $joinOk = Test-Path (Join-Path $targetDir "joiner.onnx")
+            $tokOk = Test-Path (Join-Path $targetDir "tokens.txt")
+            if (-not ($encOk -and $decOk -and $joinOk -and $tokOk)) {
+                throw "После загрузки GigaAM v4 в $targetDir отсутствуют обязательные файлы (encoder.int8.onnx / decoder.onnx / joiner.onnx / tokens.txt)."
+            }
+            Write-Host "==> [$($lang.ToUpper())] Готово!" -ForegroundColor Green
+            continue
+        }
 
         if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
             & curl.exe -L --fail --retry 3 -o $archivePath $m.Url
