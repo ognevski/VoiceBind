@@ -445,6 +445,156 @@ export interface Translations {
     simpleGlass: TooltipText;
     engines: Record<LocalEngineId, TooltipText>;
   };
+  btnTooltips: {
+    sidebar: {
+      collapse: string;
+      expand: string;
+      toTray: string;
+      navBinds: string;
+      navCatalog: string;
+      navLog: string;
+      navSettings: string;
+      foldersToggle: string;
+      allFolders: string;
+      addFolder: string;
+      importFolder: string;
+      disableAllFolders: string;
+      allFoldersOff: string;
+      folderToggle: string;
+      folderMenu: string;
+      menuEdit: string;
+      menuExport: string;
+      menuPublish: string;
+      menuDelete: string;
+      listenStart: string;
+      listenStop: string;
+      langRu: string;
+      langEn: string;
+    };
+    binds: {
+      folderToggle: string;
+      filterAll: string;
+      filterCurrent: string;
+      addBind: string;
+      recheckModels: string;
+      goSettings: string;
+      addAwakening: string;
+      editAwakening: string;
+      activateAwakening: string;
+      deactivateAwakening: string;
+      addPhase2Skill: string;
+      keepBaseToggle: string;
+      testKey: string;
+      testMacro: string;
+      testLaunch: string;
+      editBind: string;
+      deleteBind: string;
+      toggleBind: string;
+    };
+    catalog: {
+      sortPopular: string;
+      sortNew: string;
+      refresh: string;
+      publish: string;
+      auth: string;
+      logout: string;
+      install: string;
+      like: string;
+      unlike: string;
+      deleteBuild: string;
+      previewCancel: string;
+      previewConfirm: string;
+      discordLogin: string;
+      loginTab: string;
+      registerTab: string;
+      loginSubmit: string;
+      registerSubmit: string;
+      verifyBack: string;
+      verifySubmit: string;
+      publishSubmit: string;
+      gamePreset: string;
+    };
+    log: {
+      testWav: string;
+      clear: string;
+    };
+    settings: {
+      modeInstant: string;
+      modeFastWords: string;
+      modeAccurate: string;
+      sttLocal: string;
+      sttGroq: string;
+      sttDeepgram: string;
+      refreshMics: string;
+      showKey: string;
+      hideKey: string;
+      testCloud: string;
+      listenAlways: string;
+      listenHold: string;
+      captureHoldKey: string;
+      discordPttToggle: string;
+      capturePttKey: string;
+      captureResetKey: string;
+      captureEmergencyKey: string;
+      minimizeToTray: string;
+      startupAnimation: string;
+      replayStartup: string;
+      uiLangRu: string;
+      uiLangEn: string;
+    };
+    engine: {
+      downloadModel: string;
+      downloadMissingLang: string;
+      menuBtn: string;
+      menuDownloadLang: string;
+      menuDeleteLang: string;
+      deleteAllModel: string;
+      switchToRu: string;
+    };
+    modal: {
+      modeVoice: string;
+      modeSound: string;
+      triggerLangRu: string;
+      triggerLangEn: string;
+      triggerLangAll: string;
+      resetThreshold: string;
+      recordSound: string;
+      stopRecord: string;
+      actionKey: string;
+      actionMacro: string;
+      actionLaunch: string;
+      holdUnitMs: string;
+      holdUnitSec: string;
+      captureKey: string;
+      presetKey: string;
+      browseFile: string;
+      triggersPhase2: string;
+      scopeBoth: string;
+      scopePhase1: string;
+      scopePhase2: string;
+      saveBind: string;
+      cancel: string;
+      samplePlay: string;
+      sampleStop: string;
+      sampleReRecord: string;
+      sampleDelete: string;
+      sampleTrim: string;
+      sampleAutoTrim: string;
+      sampleDenoise: string;
+      sampleReset: string;
+      macroApplyAll: string;
+      macroAddKey: string;
+      macroQuickRecord: string;
+      macroStopRecord: string;
+      macroClear: string;
+      macroCaptureStep: string;
+      macroMoveUp: string;
+      macroMoveDown: string;
+      macroDeleteStep: string;
+      folderSave: string;
+      awakeningSave: string;
+    };
+  };
 }
 
 export function engineShortName(engine: LocalEngineId | string): string {
@@ -1011,6 +1161,156 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
         },
       },
     },
+    btnTooltips: {
+      sidebar: {
+        collapse: "Свернуть боковую панель в узкую полосу иконок",
+        expand: "Развернуть боковую панель с названиями и списком папок",
+        toTray: "Скрыть окно в системный трей (0% нагрузки на GPU, прослушивание продолжит работать)",
+        navBinds: "Перейти к списку голосовых и звуковых биндов",
+        navCatalog: "Открыть каталог готовых сборок сообщества",
+        navLog: "Открыть живой лог распознавания и диагностику задержки",
+        navSettings: "Открыть настройки движков, микрофона и горячих клавиш",
+        foldersToggle: "Свернуть или развернуть список папок",
+        allFolders: "Показать бинды сразу из всех папок",
+        addFolder: "Создать новую папку (профиль) для группировки биндов",
+        importFolder: "Импортировать папку биндов из локального файла .json",
+        disableAllFolders: "Выключить все папки разом, чтобы затем вручную включить только нужные",
+        allFoldersOff: "Все папки уже выключены — включите нужную папку переключателем справа",
+        folderToggle: "Включить или выключить срабатывание всех биндов в этой папке",
+        folderMenu: "Открыть действия с папкой: изменение, экспорт, публикация, удаление",
+        menuEdit: "Изменить название и ссылку на иконку папки",
+        menuExport: "Сохранить папку и её бинды в файл .json",
+        menuPublish: "Поделиться этой папкой в общем каталоге VoiceBind",
+        menuDelete: "Удалить папку (её бинды перенесутся в папку по умолчанию)",
+        listenStart: "Начать захват микрофона и распознавание команд",
+        listenStop: "Остановить прослушивание микрофона",
+        langRu: "Переключить распознавание речи на русский язык",
+        langEn: "Переключить распознавание речи на английский язык",
+      },
+      binds: {
+        folderToggle: "Включить или выключить срабатывание всех биндов текущей папки",
+        filterAll: "Показать бинды для всех языков",
+        filterCurrent: "Показать только бинды, подходящие под текущий язык распознавания",
+        addBind: "Создать новый голосовой или звуковой бинд",
+        recheckModels: "Повторно проверить наличие скачанных локальных моделей",
+        goSettings: "Перейти в Настройки, чтобы скачать модель или выбрать облачный API",
+        addAwakening: "Настроить фразу активации, длительность и поведение 2-й фазы (Awakening)",
+        editAwakening: "Изменить параметры Awakening для этой папки",
+        activateAwakening: "Вручную включить 2-ю фазу (Awakening) для этой папки",
+        deactivateAwakening: "Сбросить 2-ю фазу и вернуться к обычным биндам",
+        addPhase2Skill: "Добавить новый бинд, который работает только во время 2-й фазы",
+        keepBaseToggle: "Если включено, обычные бинды Фазы 1 остаются активны вместе со скиллами Фазы 2",
+        testKey: "Тестово нажать привязанную клавишу прямо сейчас",
+        testMacro: "Тестово выполнить всю цепочку макроса",
+        testLaunch: "Проверить запуск указанного приложения или ссылки",
+        editBind: "Открыть редактор этого бинда",
+        deleteBind: "Удалить этот бинд безвозвратно",
+        toggleBind: "Включить или временно приостановить этот бинд",
+      },
+      catalog: {
+        sortPopular: "Сначала показывать сборки с наибольшим числом лайков и установок",
+        sortNew: "Сначала показывать недавно опубликованные сборки",
+        refresh: "Принудительно загрузить свежий список сборок (мимо 60-секундного кэша)",
+        publish: "Опубликовать свою папку в общий каталог сообщества",
+        auth: "Войти или зарегистрироваться для публикации и удаления своих сборок",
+        logout: "Выйти из аккаунта каталога на этом устройстве",
+        install: "Загрузить сборку и открыть окно проверки безопасности перед импортом",
+        like: "Поставить лайк этой сборке",
+        unlike: "Убрать свой лайк с этой сборки",
+        deleteBuild: "Удалить вашу сборку из каталога",
+        previewCancel: "Закрыть просмотр без импорта сборки",
+        previewConfirm: "Подтвердить импорт безопасных биндов в новую папку",
+        discordLogin: "Авторизоваться через Discord в системном браузере",
+        loginTab: "Переключиться на вход по почте или нику",
+        registerTab: "Переключиться на создание нового аккаунта",
+        loginSubmit: "Войти в аккаунт каталога",
+        registerSubmit: "Создать аккаунт и отправить 6-значный код на почту",
+        verifyBack: "Вернуться к форме входа или регистрации",
+        verifySubmit: "Подтвердить почту введённым 6-значным кодом",
+        publishSubmit: "Отправить очищенную сборку в каталог (без launch-биндов и WAV)",
+        gamePreset: "Подставить название этой игры",
+      },
+      log: {
+        testWav: "Прогнать тестовый WAV-файл через движок без реального нажатия клавиш",
+        clear: "Очистить историю записей и сбросить счётчик срабатываний",
+      },
+      settings: {
+        modeInstant: "Мгновенный отклик по записанным звуковым образцам (Online DTW, без STT)",
+        modeFastWords: "Потоковый поиск строго по словам из биндов (Sherpa KWS)",
+        modeAccurate: "Максимальная точность распознавания речи (GigaAM v2 / Parakeet TDT)",
+        sttLocal: "Полностью офлайн на вашем ПК через Sherpa-ONNX (без интернета)",
+        sttGroq: "Облачное распознавание через HTTP API Groq / OpenAI (0% CPU)",
+        sttDeepgram: "Потоковое облачное распознавание через Deepgram WebSocket (0% CPU)",
+        refreshMics: "Обновить список подключённых микрофонов",
+        showKey: "Показать API-ключ",
+        hideKey: "Скрыть API-ключ",
+        testCloud: "Отправить тестовый запрос для проверки API-ключа и соединения",
+        listenAlways: "Микрофон слушает команды постоянно, пока активно прослушивание",
+        listenHold: "Команды распознаются только пока зажата выбранная клавиша",
+        captureHoldKey: "Нажмите, чтобы назначить клавишу удержания для прослушивания",
+        discordPttToggle: "Глушить срабатывание биндов, пока вы говорите в Discord по Push-to-Talk",
+        capturePttKey: "Нажмите, чтобы указать ту же клавишу Push-to-Talk, что и в Discord",
+        captureResetKey: "Нажмите, чтобы назначить глобальный хоткей сброса 2-й фазы (Awakening)",
+        captureEmergencyKey: "Нажмите, чтобы назначить хоткей экстренного отпускания клавиш и остановки макросов",
+        minimizeToTray: "При нажатии на крестик сворачивать окно в трей вместо выхода",
+        startupAnimation: "Показывать короткую неоновую заставку при запуске приложения",
+        replayStartup: "Проиграть стартовую анимацию ещё раз прямо сейчас",
+        uiLangRu: "Переключить текст интерфейса на русский язык",
+        uiLangEn: "Переключить текст интерфейса на английский язык",
+      },
+      engine: {
+        downloadModel: "Скачать файлы этой модели в папку данных приложения",
+        downloadMissingLang: "Докачать недостающий языковой пакет для выбранного языка речи",
+        menuBtn: "Открыть выбор языков, квантования (INT8 / FP32) и удаление модели",
+        menuDownloadLang: "Скачать этот языковой пакет",
+        menuDeleteLang: "Удалить файлы только этого языка с диска",
+        deleteAllModel: "Полностью удалить все скачанные файлы этой модели",
+        switchToRu: "Переключить язык распознавания речи на RU (требуется для T-one)",
+      },
+      modal: {
+        modeVoice: "Срабатывание по произнесённым словам или фразам",
+        modeSound: "Срабатывание по записанному звуковому образцу (хлопок, щелчок, короткое слово)",
+        triggerLangRu: "Бинд активен только в русском режиме распознавания",
+        triggerLangEn: "Бинд активен только в английском режиме распознавания",
+        triggerLangAll: "Бинд активен в обоих языковых режимах",
+        resetThreshold: "Сбросить индивидуальный порог и использовать глобальный из настроек",
+        recordSound: "Начать запись звукового образца с микрофона (до 10 сек)",
+        stopRecord: "Остановить запись и сохранить звуковой дубль",
+        actionKey: "Нажать и удержать одну клавишу или сочетание (например, Ctrl+C)",
+        actionMacro: "Выполнить цепочку клавиш со случайными или точными задержками",
+        actionLaunch: "Запустить программу, Steam-игру (по AppID) или ссылку",
+        holdUnitMs: "Указывать длительность удержания клавиши в миллисекундах",
+        holdUnitSec: "Указывать длительность удержания клавиши в секундах",
+        captureKey: "Нажмите и нажмите нужную клавишу или комбинацию на клавиатуре",
+        presetKey: "Быстро подставить эту клавишу или сочетание",
+        browseFile: "Выбрать исполняемый файл (.exe) или ярлык (.lnk) на компьютере",
+        triggersPhase2: "При срабатывании этот бинд переведёт свою папку во 2-ю фазу (Awakening)",
+        scopeBoth: "Бинд работает и в обычном режиме, и во время 2-й фазы",
+        scopePhase1: "Бинд работает только в обычной 1-й фазе (если не включено «Не скрывать»)",
+        scopePhase2: "Бинд активируется только пока включена 2-я фаза (Awakening)",
+        saveBind: "Сохранить бинд и применить его к активному распознаванию",
+        cancel: "Закрыть окно без сохранения изменений",
+        samplePlay: "Прослушать этот звуковой образец",
+        sampleStop: "Остановить воспроизведение образца",
+        sampleReRecord: "Перезаписать этот дубль новым звуком с микрофона",
+        sampleDelete: "Удалить этот звуковой дубль",
+        sampleTrim: "Обрезать образец по выбранным маркерам начала и конца",
+        sampleAutoTrim: "Автоматически убрать тишину в начале и конце записи",
+        sampleDenoise: "Ослабить фоновый шум и низкочастотный гул в образце",
+        sampleReset: "Восстановить исходную запись до всех правок",
+        macroApplyAll: "Применить указанные диапазоны удержания и пауз ко всем шагам",
+        macroAddKey: "Добавить новый шаг клавиши в конец цепочки",
+        macroQuickRecord: "Записывать нажатия с клавиатуры подряд как шаги макроса (Esc — стоп)",
+        macroStopRecord: "Остановить запись последовательности клавиш",
+        macroClear: "Удалить все шаги из этого макроса",
+        macroCaptureStep: "Нажмите, чтобы переназначить клавишу для этого шага",
+        macroMoveUp: "Переместить шаг выше в цепочке",
+        macroMoveDown: "Переместить шаг ниже в цепочке",
+        macroDeleteStep: "Удалить этот шаг из макроса",
+        folderSave: "Сохранить название и иконку папки",
+        awakeningSave: "Сохранить триггер и настройки 2-й фазы для этой папки",
+      },
+    },
   },
   en: {
     app: {
@@ -1556,6 +1856,156 @@ export const TRANSLATIONS: Record<UiLanguage, Translations> = {
           title: "Whisper Base + Silero VAD",
           body: "Highlights: universal fallback offline Whisper model supporting RU + EN together with strong background noise tolerance.",
         },
+      },
+    },
+    btnTooltips: {
+      sidebar: {
+        collapse: "Collapse the sidebar into a compact icon rail",
+        expand: "Expand the sidebar to show labels and folder controls",
+        toTray: "Hide the window to the system tray (0% GPU while listening stays active)",
+        navBinds: "View and manage voice and sound binds",
+        navCatalog: "Browse and install community bind packs",
+        navLog: "Open the live recognition log and latency diagnostics",
+        navSettings: "Configure speech engines, microphone, and hotkeys",
+        foldersToggle: "Collapse or expand the folder list",
+        allFolders: "Show binds from every folder at once",
+        addFolder: "Create a new folder (profile) to organize binds",
+        importFolder: "Import a bind folder from a local .json file",
+        disableAllFolders: "Disable all folders at once so you can turn on only the ones you need",
+        allFoldersOff: "All folders are currently disabled — toggle a folder on to activate it",
+        folderToggle: "Enable or disable all binds inside this folder",
+        folderMenu: "Folder actions: edit, export, publish, or delete",
+        menuEdit: "Edit the folder name and avatar URL",
+        menuExport: "Export this folder and its binds to a .json file",
+        menuPublish: "Publish this folder to the VoiceBind catalog",
+        menuDelete: "Delete this folder (its binds move to the default folder)",
+        listenStart: "Start capturing microphone audio and recognizing commands",
+        listenStop: "Stop listening to the microphone",
+        langRu: "Switch speech recognition language to Russian",
+        langEn: "Switch speech recognition language to English",
+      },
+      binds: {
+        folderToggle: "Enable or disable all binds in the selected folder",
+        filterAll: "Show binds for all languages",
+        filterCurrent: "Show only binds matching the active speech language",
+        addBind: "Create a new voice or sound bind",
+        recheckModels: "Re-check downloaded local model files on disk",
+        goSettings: "Open Settings to download a model or switch to Cloud API",
+        addAwakening: "Configure the trigger phrase, duration, and behavior for Phase 2 (Awakening)",
+        editAwakening: "Edit Awakening settings for this folder",
+        activateAwakening: "Manually activate Phase 2 (Awakening) for this folder",
+        deactivateAwakening: "Deactivate Phase 2 and return to base binds",
+        addPhase2Skill: "Add a new bind scoped to Phase 2 (Awakening) only",
+        keepBaseToggle: "When enabled, Phase 1 binds stay active alongside Phase 2 skills",
+        testKey: "Trigger the assigned key press right now",
+        testMacro: "Run the entire macro sequence now",
+        testLaunch: "Test launching the target app or link",
+        editBind: "Open the editor for this bind",
+        deleteBind: "Permanently delete this bind",
+        toggleBind: "Enable or temporarily disable this bind",
+      },
+      catalog: {
+        sortPopular: "Show builds sorted by popularity and likes",
+        sortNew: "Show the most recently published builds first",
+        refresh: "Force a fresh fetch from the catalog (bypasses the 60s cache)",
+        publish: "Share one of your folders with the community catalog",
+        auth: "Sign in or register to publish and manage your own builds",
+        logout: "Sign out of your catalog account on this device",
+        install: "Download the build and open the safety review dialog before importing",
+        like: "Like this build",
+        unlike: "Remove your like from this build",
+        deleteBuild: "Delete your published build from the catalog",
+        previewCancel: "Close the review dialog without importing",
+        previewConfirm: "Confirm importing sanitized binds into a new folder",
+        discordLogin: "Sign in with Discord in your default browser",
+        loginTab: "Switch to email/username sign in",
+        registerTab: "Switch to creating a new account",
+        loginSubmit: "Sign in to your catalog account",
+        registerSubmit: "Create an account and email a 6-digit verification code",
+        verifyBack: "Return to the login / registration form",
+        verifySubmit: "Verify your email using the 6-digit code",
+        publishSubmit: "Upload the sanitized build (launch binds and WAVs excluded)",
+        gamePreset: "Use this game name",
+      },
+      log: {
+        testWav: "Run a WAV file through the active engine without pressing real keys",
+        clear: "Clear log entries and reset the trigger counter",
+      },
+      settings: {
+        modeInstant: "Ultra-fast matching by recorded sound samples (Online DTW, no STT)",
+        modeFastWords: "Streaming spotter that matches strictly your bound phrases (Sherpa KWS)",
+        modeAccurate: "Highest speech recognition accuracy (GigaAM v2 / Parakeet TDT)",
+        sttLocal: "Offline recognition on your PC via Sherpa-ONNX (no internet needed)",
+        sttGroq: "Cloud recognition via Groq / OpenAI HTTP API (0% CPU)",
+        sttDeepgram: "Streaming cloud recognition via Deepgram WebSocket (0% CPU)",
+        refreshMics: "Refresh the list of connected microphones",
+        showKey: "Show API key",
+        hideKey: "Hide API key",
+        testCloud: "Send a test request to verify your API key and connectivity",
+        listenAlways: "Keep recognizing commands continuously while listening is on",
+        listenHold: "Recognize commands only while the assigned key is held down",
+        captureHoldKey: "Click to assign the Hold-to-Listen key",
+        discordPttToggle: "Suppress bind triggers while holding your Discord Push-to-Talk key",
+        capturePttKey: "Click to assign the same Push-to-Talk key used in Discord",
+        captureResetKey: "Click to assign the global hotkey that resets Phase 2 (Awakening)",
+        captureEmergencyKey: "Click to assign the hotkey that releases held keys and stops macros",
+        minimizeToTray: "Minimize to the system tray on close instead of exiting",
+        startupAnimation: "Play the short neon splash animation when VoiceBind launches",
+        replayStartup: "Replay the startup splash animation right now",
+        uiLangRu: "Switch interface text to Russian",
+        uiLangEn: "Switch interface text to English",
+      },
+      engine: {
+        downloadModel: "Download this engine's files into app data",
+        downloadMissingLang: "Download the missing language pack for your current speech language",
+        menuBtn: "Choose languages, quantization (INT8 / FP32), or delete model files",
+        menuDownloadLang: "Download this language pack",
+        menuDeleteLang: "Delete only this language's files from disk",
+        deleteAllModel: "Delete all downloaded files for this engine",
+        switchToRu: "Switch speech recognition language to RU (required for T-one)",
+      },
+      modal: {
+        modeVoice: "Trigger using spoken words or phrases",
+        modeSound: "Trigger using a recorded sound sample (clap, pop, or short word)",
+        triggerLangRu: "Bind is active only in Russian recognition mode",
+        triggerLangEn: "Bind is active only in English recognition mode",
+        triggerLangAll: "Bind is active in both language modes",
+        resetThreshold: "Reset custom threshold and fall back to the global setting",
+        recordSound: "Start recording a sound sample from your microphone (up to 10s)",
+        stopRecord: "Stop recording and save this take",
+        actionKey: "Press and hold a single key or combo (e.g. Ctrl+C)",
+        actionMacro: "Execute a sequence of keys with fixed or random delays",
+        actionLaunch: "Launch an app, Steam game (by AppID), or URL",
+        holdUnitMs: "Enter key hold duration in milliseconds",
+        holdUnitSec: "Enter key hold duration in seconds",
+        captureKey: "Click and press the desired key or shortcut on your keyboard",
+        presetKey: "Quickly fill in this key or combo",
+        browseFile: "Pick an executable (.exe) or shortcut (.lnk) from disk",
+        triggersPhase2: "Triggering this bind switches its folder into Phase 2 (Awakening)",
+        scopeBoth: "Bind stays active in both Phase 1 and Phase 2",
+        scopePhase1: "Bind runs only in Phase 1 (unless Keep Base Binds is enabled)",
+        scopePhase2: "Bind runs only while Phase 2 (Awakening) is active",
+        saveBind: "Save this bind and apply it to live recognition",
+        cancel: "Close without saving changes",
+        samplePlay: "Play this sound sample",
+        sampleStop: "Stop sample playback",
+        sampleReRecord: "Re-record this take from your microphone",
+        sampleDelete: "Delete this recorded sample",
+        sampleTrim: "Trim the sample to the selected start and end markers",
+        sampleAutoTrim: "Automatically trim leading and trailing silence",
+        sampleDenoise: "Reduce background noise and low-frequency hum",
+        sampleReset: "Restore the original recording before edits",
+        macroApplyAll: "Apply the hold and delay ranges above to every step",
+        macroAddKey: "Append a new key step to the macro",
+        macroQuickRecord: "Record keypresses sequentially as macro steps (Esc stops)",
+        macroStopRecord: "Stop recording the key sequence",
+        macroClear: "Remove all steps from this macro",
+        macroCaptureStep: "Click to rebind the key for this step",
+        macroMoveUp: "Move this step earlier in the sequence",
+        macroMoveDown: "Move this step later in the sequence",
+        macroDeleteStep: "Delete this step from the macro",
+        folderSave: "Save folder name and icon",
+        awakeningSave: "Save the Awakening trigger and Phase 2 settings for this folder",
       },
     },
   },
